@@ -30,6 +30,11 @@ private struct Candidate {
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
     private var item: NSStatusItem!
+    private let menuLogo: NSImage? = {
+        let image = Bundle.main.image(forResource: "BookmarkerMenu") ?? NSImage(systemSymbolName: "bookmark", accessibilityDescription: nil)
+        image?.isTemplate = true
+        return image
+    }()
     private let overview = SyncOverview()
     private lazy var window: NSWindow = {
         let content = WorkspaceView(model: overview, sync: syncNow, review: primaryAction, changeLimit: customThreshold,
@@ -284,8 +289,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         overview.threshold = threshold
         overview.monitoringUnavailable = watcher == nil && writer != nil
         item.menu = menu
-        let symbol = kind == .attention || kind == .stopped ? "exclamationmark.triangle" : "bookmark"
-        item.button?.image = NSImage(systemSymbolName: symbol, accessibilityDescription: "Bookmarker: \(status)")
+        let needsAttention = kind == .attention || kind == .stopped
+        item.button?.image = needsAttention ? NSImage(systemSymbolName: "exclamationmark.triangle", accessibilityDescription: nil) : menuLogo
+        item.button?.setAccessibilityLabel("Bookmarker: \(status)")
         item.button?.toolTip = "Bookmarker: \(status)"
         updates?.resumeInstallIfReady()
     }

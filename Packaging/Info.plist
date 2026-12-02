@@ -3,6 +3,7 @@
 <plist version="1.0">
 <dict>
   <key>CFBundleIdentifier</key><string>wang.henry.ChromeToSafari</string>
+  <key>CFBundleIconFile</key><string>Bookmarker.icns</string>
   <key>CFBundleName</key><string>Bookmarker</string>
   <key>CFBundleDisplayName</key><string>Bookmarker</string>
   <key>CFBundleExecutable</key><string>Bookmarker</string>

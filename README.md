@@ -1,3 +1,5 @@
+<img src="Packaging/Bookmarker.png" width="96" height="96" alt="">
+
 # Bookmarker
 
 Bookmarker is a macOS bookmark manager. Its first tool reads the personal Chrome profile and mirrors its bookmark bar directly in **Safari Favorites**, preserving folder nesting and sibling order. Safari handles delivery to other devices through iCloud.

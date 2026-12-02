@@ -24,7 +24,8 @@ check-identity:
 	@bash scripts/sign-app.sh --check
 
 app: check-identity build
-	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks"
+	mkdir -p "$(APP)/Contents/MacOS" "$(APP)/Contents/Frameworks" "$(APP)/Contents/Resources"
+	cp Packaging/Bookmarker.icns Packaging/BookmarkerMenu.pdf "$(APP)/Contents/Resources/"
 	cp Packaging/Info.plist "$(APP)/Contents/Info.plist"
 	@if [ -n "$${BUILD_VERSION:-}" ]; then \
 		plutil -replace CFBundleVersion -string "$$BUILD_VERSION" "$(APP)/Contents/Info.plist" && \
