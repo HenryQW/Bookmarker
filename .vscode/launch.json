@@ -1,0 +1,24 @@
+{
+  "configurations": [
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "name": "Debug Bookmarker",
+      "target": "Bookmarker",
+      "configuration": "debug",
+      "preLaunchTask": "swift: Build Debug Bookmarker"
+    },
+    {
+      "type": "swift",
+      "request": "launch",
+      "args": [],
+      "cwd": "${workspaceFolder}",
+      "name": "Release Bookmarker",
+      "target": "Bookmarker",
+      "configuration": "release",
+      "preLaunchTask": "swift: Build Release Bookmarker"
+    }
+  ]
+}

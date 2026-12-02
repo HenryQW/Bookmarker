@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>CFBundleIdentifier</key><string>wang.henry.ChromeToSafari</string>
+  <key>CFBundleName</key><string>Bookmarker</string>
+  <key>CFBundleDisplayName</key><string>Bookmarker</string>
+  <key>CFBundleExecutable</key><string>Bookmarker</string>
+  <key>CFBundlePackageType</key><string>APPL</string>
+  <key>CFBundleShortVersionString</key><string>0.1.0</string>
+  <key>CFBundleVersion</key><string>0.1.0</string>
+  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>SUPublicEDKey</key><string>fBfkA4obd1rd0BIQCGigAJ+BLWIZs9ZieRveoDnatro=</string>
+  <key>SUFeedURL</key><string>https://github.com/HenryQW/Bookmarker/releases/latest/download/appcast.xml</string>
+  <key>SUVerifyUpdateBeforeExtraction</key><true/>
+  <key>SURequireSignedFeed</key><true/>
+  <key>SUEnableAutomaticChecks</key><true/>
+  <key>NSHighResolutionCapable</key><true/>
+</dict>
+</plist>
