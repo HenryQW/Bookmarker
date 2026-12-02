@@ -1,0 +1,139 @@
+name: Release
+
+on:
+  push:
+    branches: [main]
+    tags: ['[0-9]*']
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    permissions:
+      contents: write
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      marketing_version: ${{ steps.version.outputs.marketing_version }}
+      artifact_name: ${{ steps.version.outputs.artifact_name }}
+    env:
+      SIGNING_IDENTITY: Bookmarker Self-Signed
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Set the version and notes
+        run: |
+          bash scripts/version.sh
+          echo "SPARKLE_PUBLIC_KEY=$(/usr/libexec/PlistBuddy -c 'Print :SUPublicEDKey' Packaging/Info.plist)" >> "$GITHUB_ENV"
+
+      - name: Export version outputs
+        id: version
+        run: |
+          echo "version=$BUILD_VERSION" >> "$GITHUB_OUTPUT"
+          echo "marketing_version=$MARKETING_VERSION" >> "$GITHUB_OUTPUT"
+          echo "artifact_name=release-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT" >> "$GITHUB_OUTPUT"
+
+      - name: Test
+        run: |
+          make test
+          python3 scripts/tests/test-release.py
+
+      - name: Import the signing identity
+        env:
+          SIGNING_CERTIFICATE_P12: ${{ secrets.SIGNING_CERTIFICATE_P12 }}
+          SIGNING_CERTIFICATE_PASSWORD: ${{ secrets.SIGNING_CERTIFICATE_PASSWORD }}
+        run: bash scripts/import-identity.sh
+
+      - name: Build the app and disk image
+        run: |
+          test -n "$SPARKLE_PUBLIC_KEY"
+          make app
+          for executable in .build/Bookmarker.app/Contents/MacOS/*; do
+            test "$(vtool -show-build "$executable" | awk '$1=="minos" {print $2}')" = 13.0
+          done
+          codesign --verify --deep --strict .build/Bookmarker.app
+          codesign -dvv .build/Bookmarker.app 2>&1 | grep -x 'Authority=Bookmarker Self-Signed' > /dev/null
+          codesign -dvv .build/Bookmarker.app/Contents/MacOS/BookmarkerWriter 2>&1 | grep -x 'Authority=Bookmarker Self-Signed' > /dev/null
+          bash scripts/dmg.sh
+
+      - name: Sign and verify the update
+        env:
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          test -n "$SPARKLE_ED_PRIVATE_KEY"
+          ARCHIVE="build/Bookmarker-$BUILD_VERSION.dmg"
+          SIGNATURE="$(printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update --ed-key-file - "$ARCHIVE")"
+          if [ "$GITHUB_REF_TYPE" = tag ]; then RELEASE="$GITHUB_REF_NAME"; else RELEASE=beta; fi
+          URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$RELEASE/Bookmarker-$BUILD_VERSION.dmg"
+          python3 scripts/appcast.py "$BUILD_VERSION" "$MARKETING_VERSION" "$URL" "$SIGNATURE" build/notes.md > build/appcast.xml
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update --ed-key-file - build/appcast.xml
+          printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update --verify --ed-key-file - build/appcast.xml
+          xmllint --noout build/appcast.xml
+          swift scripts/verify-update.swift .build/Bookmarker.app "$ARCHIVE" build/appcast.xml "$SPARKLE_PUBLIC_KEY" "$URL"
+
+      - name: Publish stable release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+        run: |
+          if ! DRAFT=$(gh release view "$GITHUB_REF_NAME" --json isDraft --jq .isDraft); then
+            gh release create "$GITHUB_REF_NAME" --verify-tag --draft --title "Bookmarker $BUILD_VERSION" --notes-file build/notes.md
+            DRAFT=true
+          fi
+          ARCHIVE="Bookmarker-$BUILD_VERSION.dmg"
+          if [ "$DRAFT" = true ]; then
+            gh release upload "$GITHUB_REF_NAME" "build/$ARCHIVE" build/appcast.xml --clobber
+            git fetch --no-tags origin 'refs/tags/*:refs/release-check/*'
+            NEWEST=$(git for-each-ref --sort=-version:refname --format='%(refname:strip=2)' refs/release-check | awk '/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found {print; found=1}')
+            if [ "$GITHUB_REF_NAME" = "$NEWEST" ]; then LATEST=true; else LATEST=false; fi
+            gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$LATEST"
+          else
+            gh release download "$GITHUB_REF_NAME" --pattern "$ARCHIVE" --pattern appcast.xml --dir build --clobber
+            URL="https://github.com/$GITHUB_REPOSITORY/releases/download/$GITHUB_REF_NAME/$ARCHIVE"
+            printf '%s' "$SPARKLE_ED_PRIVATE_KEY" | .build/artifacts/sparkle/Sparkle/bin/sign_update --verify --ed-key-file - build/appcast.xml
+            swift scripts/verify-update.swift .build/Bookmarker.app "build/$ARCHIVE" build/appcast.xml "$SPARKLE_PUBLIC_KEY" "$URL"
+          fi
+
+      - name: Save beta artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.version.outputs.artifact_name }}
+          path: |
+            build/Bookmarker-${{ env.BUILD_VERSION }}.dmg
+            build/appcast.xml
+            build/notes.md
+          if-no-files-found: error
+          retention-days: 7
+
+      - name: Remove signing identity
+        if: always()
+        run: bash scripts/cleanup-identity.sh
+
+  beta:
+    needs: build
+    runs-on: ubuntu-latest
+    concurrency:
+      group: bookmarker-beta
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    env:
+      BUILD_VERSION: ${{ needs.build.outputs.version }}
+      MARKETING_VERSION: ${{ needs.build.outputs.marketing_version }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+      - uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.artifact_name }}
+          path: build
+
+      - name: Publish rolling beta
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: bash scripts/publish-beta.sh
