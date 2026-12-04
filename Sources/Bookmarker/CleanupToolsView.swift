@@ -45,7 +45,7 @@ struct CleanupRuleEffects {
     }
 
     /// Bookmarks that each rule matches. A disabled rule is counted as if it were enabled.
-    private(set) var matches: [UUID: Int] = [:]
+    private(set) var matches: [UUID: [ChromeItem]] = [:]
     /// Bookmarks that the first matching rule sends to a different folder.
     private(set) var moves = 0
     private(set) var overlaps: [Overlap] = []
@@ -60,7 +60,7 @@ struct CleanupRuleEffects {
         for item in items where item.kind == .bookmark {
             var winners: [CleanupRule] = []
             for (rule, probe) in zip(rules, probes) where probe(item) {
-                matches[rule.id, default: 0] += 1
+                matches[rule.id, default: []].append(item)
                 if rule.enabled && folders.contains(rule.folderGUID) { winners.append(rule) }
             }
             guard let first = winners.first else { continue }
@@ -82,6 +82,7 @@ final class CleanupToolsState: ObservableObject {
     @Published var rules: [CleanupRule]
     @Published var stripTracking = false
     @Published var cleanTitles = false
+    @Published var previewRuleID: UUID?
     @Published var applyRules = false
     @Published var removed: Set<String> = []
     @Published var chosenTitles: [String: String] = [:]
@@ -109,13 +110,25 @@ final class CleanupToolsState: ObservableObject {
     /// Call when the source library changes. Equal libraries keep the current draft.
     func updateLibrary(_ items: [ChromeItem]) {
         guard self.items != items else { return }
+        let oldGroups = Dictionary(uniqueKeysWithValues: duplicates.map { ($0.id, $0.items) })
+        let newGroups = Dictionary(uniqueKeysWithValues: CleanupTools.duplicates(items).map { ($0.id, $0.items) })
+        func sameGroup(_ old: [ChromeItem], _ new: [ChromeItem]) -> Bool {
+            func normalized(_ items: [ChromeItem]) -> [ChromeItem] {
+                items.map { item in var copy = item; copy.index = 0; return copy }.sorted { $0.guid < $1.guid }
+            }
+            return normalized(old) == normalized(new)
+        }
+        let retained = Set(oldGroups.keys.filter { id in
+            guard let old = oldGroups[id], let new = newGroups[id] else { return false }
+            return sameGroup(old, new)
+        })
+        let validIDs = Set(retained.flatMap { oldGroups[$0, default: []].map(\.guid) })
+        let oldRemoved = removed, oldTitles = chosenTitles
+        removed.formIntersection(validIDs)
+        chosenTitles = chosenTitles.filter { retained.contains($0.key) }
         self.items = items
-        stripTracking = false
-        cleanTitles = false
-        applyRules = false
-        removed = []
-        chosenTitles = [:]
-        validationError = nil
+        validationError = removed != oldRemoved || chosenTitles != oldTitles
+            ? "Some duplicate choices changed because their group changed. Review them again." : nil
         cachedEffects = nil
         cachedOutput = nil
         refreshCounts()
@@ -369,7 +382,7 @@ struct CleanupToolsView: View {
                     }
                     Section {
                         ForEach($state.rules) { $rule in
-                            ruleRow($rule, matches: effects.matches[rule.id] ?? 0)
+                            ruleRow($rule, matches: effects.matches[rule.id] ?? [])
                         }
                         Button("Add Rule") { rules.append(CleanupRule()) }
                         if state.removedRule != nil {
@@ -386,7 +399,7 @@ struct CleanupToolsView: View {
         }
     }
 
-    private func ruleRow(_ rule: Binding<CleanupRule>, matches: Int) -> some View {
+    private func ruleRow(_ rule: Binding<CleanupRule>, matches: [ChromeItem]) -> some View {
         let value = rule.wrappedValue
         return HStack(alignment: .top, spacing: 8) {
             Toggle("Rule enabled", isOn: rule.enabled)
@@ -428,8 +441,7 @@ struct CleanupToolsView: View {
                             .frame(maxWidth: 240, alignment: .leading)
                             Spacer(minLength: 8)
                             if value.validPattern {
-                                Text(counted(matches, "match", "matches"))
-                                    .font(.callout).foregroundStyle(.secondary).monospacedDigit().fixedSize()
+                                matchPreviewButton(ruleID: value.id, matches: matches)
                             }
                         }
                     }
@@ -440,6 +452,37 @@ struct CleanupToolsView: View {
                 }
             }
         }.frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private func matchPreviewButton(ruleID: UUID, matches: [ChromeItem]) -> some View {
+        let count = counted(matches.count, "match", "matches")
+        return Button(count) { state.previewRuleID = ruleID }
+            .buttonStyle(.link)
+            .font(.callout).monospacedDigit().fixedSize()
+            .disabled(matches.isEmpty)
+            .accessibilityHint("Show matching bookmarks")
+            .popover(isPresented: Binding(
+                get: { state.previewRuleID == ruleID && !matches.isEmpty },
+                set: { if !$0 && state.previewRuleID == ruleID { state.previewRuleID = nil } }
+            )) {
+                VStack(alignment: .leading, spacing: 0) {
+                    Text(count).font(.headline).padding(12)
+                    Divider()
+                    List(matches, id: \.guid) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.title.isEmpty ? "Untitled" : item.title).font(.body)
+                            Text(item.url ?? "").foregroundStyle(.secondary).truncationMode(.middle)
+                                .help(item.url ?? "")
+                            Text(location(item)).foregroundStyle(.secondary)
+                        }
+                        .font(.callout).lineLimit(1).textSelection(.enabled)
+                        .padding(.vertical, 3)
+                    }
+                    .listStyle(.plain)
+                    .frame(height: CGFloat(min(matches.count, 5)) * 64)
+                }
+                .frame(width: 360)
+            }
     }
 
     private func actionIcon(_ title: String, _ symbol: String) -> some View {

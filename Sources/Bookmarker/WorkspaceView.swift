@@ -3,14 +3,17 @@ import SwiftUI
 
 struct WorkspaceView: View {
     enum Page: String, CaseIterable, Identifiable {
-        case sync = "Sync", clean = "Cleanup", health = "Link Health", history = "History"
+        case sync = "Sync", folders = "Folders", clean = "Cleanup", health = "Link Health", history = "History", settings = "Settings"
         var id: Self { self }
+        var readsLibrary: Bool { self == .folders || self == .clean || self == .health }
         var symbol: String {
             switch self {
             case .sync: return "arrow.triangle.2.circlepath"
+            case .folders: return "folder"
             case .clean: return "wand.and.stars"
             case .health: return "link"
             case .history: return "clock.arrow.circlepath"
+            case .settings: return "gearshape"
             }
         }
     }
@@ -23,10 +26,18 @@ struct WorkspaceView: View {
     let propose: ([ChromeItem], String) -> Void
     let inspect: (UUID) -> Void
     let undo: (UUID) -> Void
-    @StateObject private var navigation = WorkspaceNavigation()
+    @ObservedObject var navigation: WorkspaceNavigation
+    let updates: Updates?
     @StateObject private var cleanup = CleanupToolsState()
     @StateObject private var health = HealthViewModel()
+    @AppStorage(FolderViewMode.preferenceKey) private var folderViewMode = FolderViewMode.list
     private var page: Page { navigation.page }
+    private var browsingFolders: Bool { page == .folders && model.libraryItems != nil }
+    private var windowTitle: String {
+        guard browsingFolders, let id = navigation.folderPath.last,
+              let folder = model.libraryItems?.first(where: { $0.guid == id }) else { return page.rawValue }
+        return folder.title.isEmpty ? "Untitled Folder" : folder.title
+    }
     /// The selected batch, only while History still lists it.
     private var selectedBatch: HistoryEntry? { model.history.first { $0.id == navigation.batch } }
     private var batch: UUID? { selectedBatch?.id }
@@ -61,6 +72,12 @@ struct WorkspaceView: View {
                 switch page {
                 case .sync:
                     SyncView(model: model, sync: sync, review: review, changeLimit: changeLimit)
+                case .settings:
+                    if let updates {
+                        UpdatesSettingsView(updates: updates)
+                    } else {
+                        WorkspaceMessage("Software updates are unavailable in this build.")
+                    }
                 case .history:
                     if model.history.isEmpty {
                         WorkspaceMessage("Approved cleanup batches appear here.") {
@@ -92,9 +109,12 @@ struct WorkspaceView: View {
                             if let id = ids.first, model.canChangeLimit { inspect(id) }
                         }
                     }
-                case .clean, .health:
+                case .folders, .clean, .health:
                     if let items = model.libraryItems {
-                        if page == .clean {
+                        if page == .folders {
+                            BookmarkFolderView(items: items, selection: $navigation.bookmarkSelection,
+                                               path: $navigation.folderPath, mode: folderViewMode, goBack: navigation.goBack)
+                        } else if page == .clean {
                             CleanupToolsView(items: items, state: cleanup,
                                              blockedReason: model.canSync ? nil : model.status,
                                              onApply: propose)
@@ -103,7 +123,7 @@ struct WorkspaceView: View {
                         }
                     } else if let error = model.libraryError {
                         WorkspaceMessage(error) {
-                            Button("Reload Bookmarks", action: loadLibrary).keyboardShortcut("r", modifiers: .command)
+                            Button("Reload Bookmarks", action: loadLibrary)
                         }
                     } else {
                         ProgressView("Reading bookmarks…")
@@ -128,27 +148,45 @@ struct WorkspaceView: View {
                     }
                 }
             }
-            .navigationTitle(page.rawValue)
+            .navigationTitle(windowTitle)
             .toolbar {
                 ToolbarItem(placement: .navigation) {
                     Button {
-                        navigation.columns = navigation.columns == .detailOnly ? .all : .detailOnly
+                        navigation.toggleSidebar()
                     } label: {
                         Label("Toggle Sidebar", systemImage: "sidebar.left")
                     }
                     .help("Show or hide the sidebar")
-                    .keyboardShortcut("s", modifiers: [.control, .command])
                 }
-                if (page == .clean || page == .health) && model.libraryItems != nil {
+                if browsingFolders && (folderViewMode == .icons || !navigation.folderPath.isEmpty) {
+                    ToolbarItem(placement: .navigation) {
+                        Button(action: navigation.goBack) { Label("Back", systemImage: "chevron.backward") }
+                            .labelStyle(.iconOnly)
+                            .help("Go to the enclosing folder")
+                            .keyboardShortcut("[", modifiers: .command)
+                            .disabled(navigation.folderPath.isEmpty)
+                    }
+                }
+                if page == .folders {
+                    ToolbarItem {
+                        Picker("Folder view", selection: $folderViewMode) {
+                            Label("List", systemImage: "list.bullet").tag(FolderViewMode.list)
+                            Label("Icons", systemImage: "square.grid.2x2").tag(FolderViewMode.icons)
+                        }
+                        .pickerStyle(.segmented)
+                        .help("Choose folder view")
+                    }
+                }
+                if page.readsLibrary && model.libraryItems != nil {
                     ToolbarItem {
                         Button(action: loadLibrary) { Label("Reload Bookmarks", systemImage: "arrow.clockwise") }
-                            .help("Reload Bookmarks").keyboardShortcut("r", modifiers: .command)
+                            .help("Reload Bookmarks")
                     }
                 }
             }
         }
         .onChange(of: page) { page in
-            if page == .clean || page == .health { loadLibrary() }
+            if page.readsLibrary { loadLibrary() }
         }
         .frame(minWidth: 800, minHeight: 480)
     }
@@ -209,9 +247,19 @@ struct HistoryEntry: Identifiable {
     var dateText: String { date.formatted(date: .abbreviated, time: .shortened) }
 }
 
-private final class WorkspaceNavigation: ObservableObject {
+final class WorkspaceNavigation: ObservableObject {
     @Published var columns: NavigationSplitViewVisibility = .all
+    func toggleSidebar() { columns = columns == .detailOnly ? .all : .detailOnly }
+
     @Published var page: WorkspaceView.Page = .sync
     @Published var historyOrder = [KeyPathComparator(\HistoryEntry.date, order: .reverse)]
+    @Published var bookmarkSelection = Set<String>()
+    @Published var folderPath = [String]()
     @Published var batch: UUID?
+
+    func goBack() {
+        guard !folderPath.isEmpty else { return }
+        folderPath.removeLast()
+        bookmarkSelection.removeAll()
+    }
 }

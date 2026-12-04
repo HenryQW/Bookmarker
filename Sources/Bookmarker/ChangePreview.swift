@@ -35,6 +35,7 @@ struct ChangePreviewRow: Identifiable {
     let proposed: [Detail]
     /// The row saves a mapping to an existing Safari item. It writes nothing to Safari.
     var linked = false
+    var cleanup = false
 
     var changedFields: [String] {
         guard group == "Update" || group == "Update and Move" else { return [] }
@@ -46,6 +47,26 @@ struct ChangePreviewRow: Identifiable {
 }
 
 extension ChangePreviewRow {
+    static func cleanupRows(library: CleanupLibrary, id: UUID) -> [ChangePreviewRow] {
+        library.changes(for: id).compactMap { change in
+            guard let item = change.after ?? change.before else { return nil }
+            let paths = library.paths(for: id, guid: item.guid)
+            func details(_ value: ChromeItem, path: String?) -> [Detail] {
+                var result = [Detail(label: "Title", value: value.title)]
+                if let url = value.url { result.append(Detail(label: "Address", value: url)) }
+                result.append(Detail(label: "Folder", value: path ?? "Historical path unavailable"))
+                result.append(Detail(label: "Position", value: String(value.index + 1)))
+                return result
+            }
+            let group = change.after == nil ? "Cleanup: Exclude" : change.before == nil ? "Cleanup: Create" :
+                change.before?.parentGUID != change.after?.parentGUID ? "Cleanup: Move" : "Cleanup: Update"
+            return ChangePreviewRow(id: "cleanup-" + item.guid, group: group,
+                                    systemImage: item.kind == .folder ? "folder" : "bookmark",
+                                    typeName: item.kind == .folder ? "Folder" : "Bookmark", title: item.title,
+                                    subtitle: item.url ?? "Folder", previous: change.before.map { details($0, path: paths.before) } ?? [],
+                                    proposed: change.after.map { details($0, path: paths.after) } ?? [], cleanup: true)
+        }
+    }
     static func rows(plan: SyncPlan, previous: SyncState, snapshot: SafariSnapshot? = nil) -> [ChangePreviewRow] {
         let operations = plan.applyRequest?.operations ?? []
         let oldItems = previous.entries.mapValues(\.lastSynced)
@@ -138,8 +159,10 @@ struct ChangePreview: View {
     private var totals: String {
         func counted(_ count: Int, _ noun: String) -> String { "\(count) \(noun)\(count == 1 ? "" : "s")" }
         guard applyTitle != nil else { return counted(rows.count, "change") }
+        let cleanup = rows.filter(\.cleanup).count
         let linked = rows.filter(\.linked).count
-        return ChangeSummary(safariWrites: rows.count - linked, linkedItems: linked).text
+        let safari = ChangeSummary(safariWrites: rows.count - linked - cleanup, linkedItems: linked).text
+        return cleanup == 0 ? safari : safari + " · " + counted(cleanup, "cleanup change")
     }
 
     private func isExpanded(_ id: String) -> Binding<Bool> {

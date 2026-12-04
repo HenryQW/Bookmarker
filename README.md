@@ -19,7 +19,7 @@ Open the Bookmarker window to see the source, destination, sync status and revie
 | Setting or action | Behavior |
 | --- | --- |
 | Source | Reads `Profile 1/AccountBookmarks` from Google Chrome. Includes the bookmark bar and nonempty Other Bookmarks and Mobile Bookmarks folders. |
-| Automatic checks | After the first approved sync, checks when either bookmark file changes, when Safari quits, and when the Mac wakes or the utility starts. macOS batches file notifications. Writes wait for Safari to quit. Unrelated pending iCloud changes can stay queued. The writer checks that Safari preserves each earlier order before saving. Changes to the same bookmark or its folder must wait for iCloud. |
+| Automatic checks | After the first approved sync, checks when either bookmark file changes, when Safari quits, and when the Mac wakes or the utility starts. macOS batches file notifications. Sync pauses when the saved state is inaccessible and retries after unlock. Writes wait for Safari to quit. Unrelated pending iCloud changes can stay queued. The writer checks that Safari preserves each earlier order before saving. Changes to the same bookmark or its folder must wait for iCloud. |
 | Sync Now | Checks the current bookmarks immediately. The first sync, conflicts, and changes above the threshold still require review. |
 | Review Limit | Defaults to 25 changed items. Choose **Every change** to review each sync. A folder counts as one item. |
 | Resolve Conflicts | Keep the edited Safari version as an independent copy and review the fresh Chrome copy. Chrome remains read-only. |
@@ -27,7 +27,7 @@ Open the Bookmarker window to see the source, destination, sync status and revie
 
 ## Bookmark tools
 
-The sidebar opens **Sync**, **Cleanup**, **Link Health**, and **History**. A first sync can link matching Safari items after review. Other Safari-only items stay in place relative to each other. An existing Bookmarker installation reviews the move out of its previous sync folder.
+The sidebar opens **Sync**, **Folders**, **Cleanup**, **Link Health**, **History**, and **Settings**. Open **Folders** to browse the Chrome bookmark hierarchy with approved cleanup changes. Choose List in the Folders toolbar to expand the tree. Choose Icons to browse one folder at a time. Double-click a folder in Icons to enter it and use Back to return. Switching layouts keeps the current folder and visible selection. Select bookmarks to copy their addresses with Command-C. Double-click a web bookmark to open it. The **View** menu switches pages, shows or hides the sidebar, and reloads bookmarks with Command-R. A first sync can link matching Safari items after review. Other Safari-only items stay in place relative to each other. An existing Bookmarker installation reviews the move out of its previous sync folder.
 
 Choose **Suggestions**, **Duplicates**, or **Folder Rules** in Cleanup. You can switch tools before review. **Review Cleanup** includes selections from all three tools.
 
@@ -36,17 +36,17 @@ Cleanup starts with the Chrome source and includes previously approved cleanup c
 | Tool | How to use it |
 | --- | --- |
 | Tracking parameters | In Cleanup, select tracking removal to strip recognized analytics fields. The tool keeps fragments, functional fields, and links with recognized signing or authentication parameters. |
-| Duplicate bookmarks | Inspect copies with identical addresses or addresses that match after tracking removal. Select the copies to keep and optionally choose their title. |
+| Duplicate bookmarks | Inspect copies with identical addresses or addresses that match after tracking removal. Select the copies to keep and optionally choose their title. If the retained copies disappear or change address in Chrome, Bookmarker restores the surviving copies. |
 | Titles | Select title cleanup to normalize whitespace and collapse repeated site suffixes. Expand a changed row in the review to compare both titles. |
-| Folder rules | Add domain, title, address path, or regular expression rules. Choose an existing destination folder. Move a rule higher to resolve an overlap. Rules run on request. |
+| Folder rules | Add domain, title, address path, or regular expression rules. Click the match count to preview each bookmark’s title, address, and current folder. Choose an existing destination folder. Move a rule higher to resolve an overlap. Rules run on request. |
 | Batch history and undo | Select a batch in History and choose **Details** to inspect its changes. Review Undo calculates a new change list against the current library. A dependent edit can require undoing a later batch first. |
-| Link health | Search or sort the table, select links, then choose the counted check action. Checks distinguish available, redirected, restricted, broken, and temporarily unavailable addresses. Cancel to stop the remaining checks. |
+| Link health | Search or sort the table, select links, then choose the counted check action. Checks distinguish available, redirected, restricted, broken, and temporarily unavailable addresses. Checks continue when you open another page. Choose Cancel to stop the remaining checks. |
 
-Sync, cleanup, and undo share a searchable change sheet. The sheet groups changes by action. Expand a row to inspect its previous and proposed values. Searching filters the display and leaves the complete batch selected. Cancel discards the proposal. Applying a cleanup saves its changes and history together through the sync transaction. If Safari has independent changes, resolve them under Sync before starting the cleanup again.
+Sync, cleanup, and undo share a searchable change sheet. The sheet groups changes by action and counts cleanup decisions separately from Safari changes. Expand a row to inspect its previous and proposed values. Searching filters the display and leaves the complete batch selected. Cancel discards the proposal. Applying a cleanup saves its changes and history together through the sync transaction. If Safari has independent changes, resolve them under Sync before starting the cleanup again.
 
 ## Software Updates
 
-Open **Bookmarker → Settings…** (Command-comma) to select Stable or Beta, check for updates, and control automatic checks and installation on quit. Stable follows the latest release. Beta follows successful builds from `main`. Sparkle installs a newer version when one becomes available on the selected channel.
+Select **Settings** below **History**, or use **Bookmarker → Settings…** (Command-comma), to select Stable or Beta, check for updates, and control automatic checks and installation on quit. Stable follows the latest release. Beta follows successful builds from `main`. Sparkle installs a newer version when one becomes available on the selected channel.
 
 ### Release signing
 

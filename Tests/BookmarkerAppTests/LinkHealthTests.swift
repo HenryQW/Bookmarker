@@ -30,7 +30,7 @@ private final class HealthProtocol: URLProtocol {
         Self.lock.unlock()
         if status == 0 { return }
         if status < 0 {
-            let code: URLError.Code = status == -1 ? .timedOut : (status == -2 ? .cannotFindHost : .secureConnectionFailed)
+            let code = URLError.Code(rawValue: status) ?? .unknown
             client?.urlProtocol(self, didFailWithError: URLError(code))
             return
         }
@@ -50,7 +50,7 @@ struct LinkHealthTests {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HealthProtocol.self]
         let checker = LinkHealthChecker(configuration: config)
-        HealthProtocol.reset([405, 200, 501, 200, 404, 429, 403, 302, 200, -1])
+        HealthProtocol.reset([405, 200, 501, 200, 404, 429, 403, 302, 200, URLError.timedOut.rawValue])
 
         #expect(try await checker.check("file:///tmp/bookmark") == .unsupported)
         #expect(try await checker.check("https://user@example.test") == .unsupported)
@@ -75,12 +75,28 @@ struct LinkHealthTests {
         let config = URLSessionConfiguration.ephemeral
         config.protocolClasses = [HealthProtocol.self]
         let checker = LinkHealthChecker(configuration: config)
-        HealthProtocol.reset([-2, -3])
+        HealthProtocol.reset([URLError.cannotFindHost.rawValue, URLError.secureConnectionFailed.rawValue])
 
         #expect(try await checker.check("https://missing.test/") == .unreachable)
         #expect(try await checker.check("https://badtls.test/") == .unreachable)
         #expect(LinkHealth.unreachable.label == "Could not connect")
         #expect(HealthProtocol.snapshot().0.count == 2)
+    }
+
+    @Test @MainActor func requestCancellationLeavesTheRestOfTheBatchRunning() async {
+        let config = URLSessionConfiguration.ephemeral
+        config.protocolClasses = [HealthProtocol.self]
+        let checker = LinkHealthChecker(configuration: config)
+        HealthProtocol.reset([URLError.userCancelledAuthentication.rawValue, URLError.cancelled.rawValue, 200])
+        let items = (0..<3).map {
+            ChromeItem(guid: "link-\($0)", parentGUID: nil, index: $0, kind: .bookmark,
+                       title: "Example", url: "https://example.test/\($0)")
+        }
+        let model = HealthViewModel()
+        model.start(items) { try await checker.check($0) }
+        await model.task?.value
+        #expect(model.completed == 3)
+        #expect(items.map { model.state(for: $0) } == [.result(.restricted), .result(.temporary), .result(.success)])
     }
 
     @Test func cancelledCheckDoesNotSendRequest() async throws {

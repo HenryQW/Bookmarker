@@ -109,15 +109,15 @@ struct CleanupToolsTests {
         #expect(CleanupSummary(before: items, after: output).text == "1 address · 1 title · 1 move")
 
         let effects = CleanupRuleEffects(items: items, rules: [domain, title])
-        #expect(effects.matches[domain.id] == 1)
-        #expect(effects.matches[title.id] == 1)
+        #expect(effects.matches[domain.id] == [items[2]])
+        #expect(effects.matches[title.id] == [items[2]])
         #expect(effects.moves == 1)
         #expect(effects.overlaps == [CleanupRuleEffects.Overlap(title: " News  today ", count: 2, destination: folderB)])
 
         var off = domain
         off.enabled = false
         let disabled = CleanupRuleEffects(items: items, rules: [off])
-        #expect(disabled.matches[off.id] == 1)
+        #expect(disabled.matches[off.id] == [items[2]])
         #expect(disabled.moves == 0)
     }
 
@@ -127,7 +127,7 @@ struct CleanupToolsTests {
         let rule = CleanupRule(field: .regex, pattern: "example\\.com", folderGUID: folderA)
         #expect(try JSONDecoder().decode(CleanupRule.self, from: JSONEncoder().encode(rule)) == rule)
     }
-    @Test func draftSurvivesEqualLibraryAndResetsForChangedLibrary() {
+    @Test func draftKeepsSwitchesAndInvalidatesChangedGroups() {
         let items = [item(one, "One", "https://example.com/?utm_x=1"),
                      item(two, "Two", "https://example.com/")]
         let rule = CleanupRule(field: .domain, pattern: "example.com", folderGUID: folderA)
@@ -142,13 +142,17 @@ struct CleanupToolsTests {
         #expect(state.removed == [two])
         #expect(state.chosenTitles["https://example.com/"] == "One")
 
+        #expect(state.ruleEffects.matches[rule.id] == items)
         var changed = items
         changed[0].title = "Updated"
         state.updateLibrary(changed)
-        #expect(!state.stripTracking && !state.cleanTitles && !state.applyRules)
+        #expect(state.stripTracking && state.cleanTitles && state.applyRules)
         #expect(state.removed.isEmpty && state.chosenTitles.isEmpty)
         #expect(state.rules == [rule])
         #expect(state.items == changed)
+        #expect(state.ruleEffects.matches[rule.id] == changed)
+        state.rules[0].pattern = "unmatched.test"
+        #expect(state.ruleEffects.matches[rule.id] == nil)
         #expect(state.duplicates[0].items[0].title == "Updated")
     }
 
@@ -177,11 +181,28 @@ struct CleanupToolsTests {
         let regex = CleanupRule(field: .regex, pattern: "example\\.com", folderGUID: folderA)
         let invalid = CleanupRule(field: .regex, pattern: "[", folderGUID: folderA)
         let effects = CleanupRuleEffects(items: items, rules: [regex, invalid])
-        #expect(effects.matches[regex.id] == 1)
+        #expect(effects.matches[regex.id] == [items[1]])
         #expect(effects.matches[invalid.id] == nil)
         var options = CleanupOptions()
         options.applyRules = true
         #expect(CleanupTools.result(items: items, rules: [invalid, regex], options: options)[1].parentGUID == folderA)
     }
 
+}
+
+extension CleanupToolsTests {
+    @Test func unrelatedEditRetainsDuplicateDraft() {
+        let first = item(one, "One", "https://example.com/")
+        let second = item(two, "Two", "https://example.com/")
+        let other = item(UUID().uuidString, "Other", "https://other.example/")
+        let state = CleanupToolsState(items: [first, second, other], rules: [])
+        state.removed = [two]
+        state.chosenTitles = ["https://example.com/": "One"]
+        state.stripTracking = true; state.cleanTitles = true; state.applyRules = true
+        var edited = other; edited.title = "Changed"
+        state.updateLibrary([first, second, edited])
+        #expect(state.removed == [two] && state.chosenTitles["https://example.com/"] == "One")
+        #expect(state.stripTracking && state.cleanTitles && state.applyRules)
+        #expect(state.validationError == nil)
+    }
 }

@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import Darwin
+import CoreGraphics
 import BookmarkerCore
 @testable import Bookmarker
 
@@ -22,7 +23,7 @@ struct BookmarkerAppTests {
         #expect(recoveryMatch(transaction, snapshot: SafariSnapshot(revision: "before", folderUUID: folder, items: [])) == .unchanged)
         let item = SafariItem(uuid: safariID, parentUUID: folder, index: 0, kind: .bookmark, title: "Example", url: "https://example.com")
         #expect(recoveryMatch(transaction, snapshot: SafariSnapshot(revision: "after", folderUUID: folder, items: [item])) == .matchesProposed)
-        #expect(recoveryMatch(transaction, snapshot: SafariSnapshot(revision: "after", folderUUID: folder, items: [])) == .ambiguous)
+        #expect(recoveryMatch(transaction, snapshot: SafariSnapshot(revision: "after", folderUUID: folder, items: [])) == .unchanged)
         var edited = item
         edited.title = "Edited"
         #expect(recoveryMatch(transaction, snapshot: SafariSnapshot(revision: "after", folderUUID: folder, items: [edited])) == .ambiguous)
@@ -34,6 +35,22 @@ struct BookmarkerAppTests {
         let child = SafariItem(uuid: safariID, parentUUID: folder, index: 0, kind: .bookmark, title: "Example", url: "https://example.com")
         let snapshot = SafariSnapshot(revision: "after", folderUUID: bar, items: [wrapper, child])
         #expect(recoveryMatch(transaction, snapshot: snapshot) == .matchesProposed)
+    }
+
+    @Test func unrelatedEditBeforeLegacyMigrationAllowsDiscard() throws {
+        let bar = UUID().uuidString, previous = try pending().proposed
+        let wrapper = SafariItem(uuid: folder, parentUUID: bar, index: 0, kind: .folder, title: "Former destination", url: nil)
+        let child = SafariItem(uuid: safariID, parentUUID: folder, index: 0, kind: .bookmark, title: "Example", url: "https://example.com")
+        var snapshot = SafariSnapshot(revision: "before", folderUUID: bar, items: [wrapper, child])
+        let plan = try SyncPlanner.plan(chrome: previous.entries.values.map(\.lastSynced), safari: snapshot, state: previous,
+                                        initialSyncConfirmed: true, changeThreshold: 25)
+        let pending = PendingTransaction(beforeRevision: snapshot.revision, previous: previous, proposed: plan.proposedState,
+                                         request: try #require(plan.applyRequest))
+        snapshot.revision = "changed"
+        snapshot.items.append(SafariItem(uuid: UUID().uuidString, parentUUID: bar, index: 1, kind: .folder, title: "Independent", url: nil))
+        #expect(recoveryMatch(pending, snapshot: snapshot) == .unchanged)
+        snapshot.items[1].title = "Edited"
+        #expect(recoveryMatch(pending, snapshot: snapshot) == .ambiguous)
     }
 
     @Test func adoptionOnlyFirstSyncHasAnExplicitPreview() throws {
@@ -55,9 +72,15 @@ struct BookmarkerAppTests {
         var state = StoredState()
         state.pending = try pending()
         try store.save(state)
-        #expect(try store.load().pending?.request == state.pending?.request)
-        try Data("broken".utf8).write(to: store.file)
-        #expect(throws: (any Error).self) { try store.load() }
+        let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+        if session?["CGSSessionScreenIsLocked"] as? Bool == true {
+            #expect(throws: StateUnavailable.self) { try store.load() }
+        } else {
+            #expect(try store.load().pending?.request == state.pending?.request)
+        }
+        // Use a new unprotected fixture to exercise corruption even during a locked test run.
+        try Data("broken".utf8).write(to: store.file, options: [.atomic, .noFileProtection])
+        #expect(throws: AppError.self) { try store.load() }
     }
 
     @Test func writerRejectsMalformedAndFailedResponses() throws {
@@ -125,5 +148,61 @@ extension BookmarkerAppTests {
         }
         let legacy = Data(#"{"committed":{"entries":{}}}"#.utf8)
         #expect(try JSONDecoder().decode(StoredState.self, from: legacy).library.history.isEmpty)
+    }
+}
+
+extension BookmarkerAppTests {
+    @Test func recoveryDiscardsUnstartedRenameAfterIndependentInsertion() throws {
+        let before = ChromeItem(guid: chromeID, parentGUID: nil, index: 0, kind: .bookmark, title: "Before", url: "https://example.com")
+        var after = before; after.title = "After"
+        let previous = SyncState(folderUUID: folder, entries: [chromeID: MappingEntry(safariUUID: safariID, lastSynced: before)])
+        let managed = SafariItem(uuid: safariID, parentUUID: folder, index: 0, kind: .bookmark, title: before.title, url: before.url)
+        let snapshot = SafariSnapshot(revision: "before", folderUUID: folder, items: [managed])
+        let plan = try SyncPlanner.plan(chrome: [after], safari: snapshot, state: previous, initialSyncConfirmed: false, changeThreshold: 0)
+        let pending = PendingTransaction(beforeRevision: "before", previous: previous, proposed: plan.proposedState, request: try #require(plan.applyRequest))
+        let independent = SafariItem(uuid: UUID().uuidString, parentUUID: folder, index: 1, kind: .bookmark, title: "Independent", url: "https://local.example")
+        #expect(recoveryMatch(pending, snapshot: SafariSnapshot(revision: "changed", folderUUID: folder, items: [managed, independent])) == .unchanged)
+        var altered = managed; altered.title = "Different"
+        #expect(recoveryMatch(pending, snapshot: SafariSnapshot(revision: "changed", folderUUID: folder, items: [altered, independent])) == .ambiguous)
+    }
+
+    @Test func cleanupReviewShowsExclusionAndHistoricalPaths() throws {
+        let work = ChromeItem(guid: UUID().uuidString, parentGUID: nil, index: 0, kind: .folder, title: "Work", url: nil)
+        let archive = ChromeItem(guid: UUID().uuidString, parentGUID: work.guid, index: 0, kind: .folder, title: "Archive", url: nil)
+        let keep = ChromeItem(guid: chromeID, parentGUID: archive.guid, index: 0, kind: .bookmark, title: "Keep", url: "https://example.com")
+        let excluded = ChromeItem(guid: safariID, parentGUID: archive.guid, index: 1, kind: .bookmark, title: "Excluded", url: "https://example.com")
+        var library = CleanupLibrary()
+        try library.record(before: [work, archive, keep, excluded], after: [work, archive, keep], name: "Duplicates")
+        let rows = ChangePreviewRow.cleanupRows(library: library, id: try #require(library.history.first?.id))
+        #expect(rows.count == 1 && rows[0].cleanup && rows[0].group == "Cleanup: Exclude")
+        #expect(rows[0].previous.contains { $0.label == "Folder" && $0.value == "Safari Favorites / Work / Archive" })
+    }
+}
+
+extension BookmarkerAppTests {
+    @Test func unreadableStatePausesInsteadOfClaimingCorruption() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("state.json")
+        try Data("{}".utf8).write(to: file)
+        try FileManager.default.setAttributes([.posixPermissions: 0], ofItemAtPath: file.path)
+        defer { try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path) }
+        #expect(throws: StateUnavailable.self) { try StateStore(file: file).load() }
+    }
+
+    @Test func historyKeepsDistinctRecordedPathsForMove() throws {
+        let work = ChromeItem(guid: UUID().uuidString, parentGUID: nil, index: 0, kind: .folder, title: "Work", url: nil)
+        let personal = ChromeItem(guid: UUID().uuidString, parentGUID: nil, index: 1, kind: .folder, title: "Personal", url: nil)
+        let workArchive = ChromeItem(guid: UUID().uuidString, parentGUID: work.guid, index: 0, kind: .folder, title: "Archive", url: nil)
+        let personalArchive = ChromeItem(guid: UUID().uuidString, parentGUID: personal.guid, index: 0, kind: .folder, title: "Archive", url: nil)
+        let bookmark = ChromeItem(guid: chromeID, parentGUID: workArchive.guid, index: 0, kind: .bookmark, title: "Link", url: "https://example.com")
+        var moved = bookmark; moved.parentGUID = personalArchive.guid
+        var library = CleanupLibrary()
+        try library.record(before: [work, personal, workArchive, personalArchive, bookmark], after: [work, personal, workArchive, personalArchive, moved], name: "Move")
+        let rows = ChangePreviewRow.cleanupRows(library: library, id: try #require(library.history.first?.id))
+        #expect(rows.first?.group == "Cleanup: Move")
+        #expect(rows.first?.previous.contains { $0.value == "Safari Favorites / Work / Archive" } == true)
+        #expect(rows.first?.proposed.contains { $0.value == "Safari Favorites / Personal / Archive" } == true)
     }
 }

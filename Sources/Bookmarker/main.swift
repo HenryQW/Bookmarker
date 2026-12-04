@@ -28,17 +28,19 @@ private struct Candidate {
 }
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuItemValidation {
     private var item: NSStatusItem!
     private let menuLogo: NSImage? = {
         let image = Bundle.main.image(forResource: "BookmarkerMenu") ?? NSImage(systemSymbolName: "bookmark", accessibilityDescription: nil)
         image?.isTemplate = true
         return image
     }()
+    private let navigation = WorkspaceNavigation()
     private let overview = SyncOverview()
     private lazy var window: NSWindow = {
         let content = WorkspaceView(model: overview, sync: syncNow, review: primaryAction, changeLimit: customThreshold,
-                                    loadLibrary: loadLibrary, propose: proposeCleanup, inspect: inspectCleanup, undo: undoCleanup)
+                                    loadLibrary: loadLibrary, propose: proposeCleanup, inspect: inspectCleanup, undo: undoCleanup,
+                                    navigation: navigation, updates: updates)
         let controller = NSHostingController(rootView: content)
         let window = NSWindow(contentViewController: controller)
         window.styleMask.insert(.fullSizeContentView)
@@ -58,18 +60,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var writer: Writer!
     private var watcher: BookmarkWatcher?
     private var updates: Updates?
-    private var settingsWindow: NSWindow?
     private var needsCheck = false
     private var lockFD: Int32 = -1
     private var busy = false {
         didSet {
-            if !busy && needsCheck { DispatchQueue.main.async { [weak self] in self?.checkIfNeeded() } }
+            if !busy && resumeAfterBusy {
+                resumeAfterBusy = false
+                DispatchQueue.main.async { [weak self] in self?.loadStateAndResume() }
+            } else if !busy && needsCheck { DispatchQueue.main.async { [weak self] in self?.checkIfNeeded() } }
         }
     }
     private var candidate: Candidate?
     private var kind = SyncKind.working
     private var status = "Starting"
     private var detail = ""
+    private var resumeAfterBusy = false
+    private var stateUnavailable = false
     private var recoveryAmbiguous = false
     private var readOnlyPreview = false
     private typealias DisplayStatus = (kind: SyncKind, status: String, detail: String)
@@ -95,10 +101,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             if Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") != nil {
                 updates = Updates { [weak self] in
                     guard let self else { return false }
-                    return !self.busy && self.state.pending == nil
+                    return !self.busy && !self.stateUnavailable && self.state.pending == nil
                 }
             }
-            state = try store.load()
             guard let executable = Bundle.main.executableURL?.deletingLastPathComponent().appendingPathComponent("BookmarkerWriter") else {
                 throw AppError.message("The bundled bookmark writer is missing. Rebuild the app.")
             }
@@ -109,9 +114,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             let notifications = NSWorkspace.shared.notificationCenter
             notifications.addObserver(self, selector: #selector(safariDidQuit(_:)), name: NSWorkspace.didTerminateApplicationNotification, object: nil)
             notifications.addObserver(self, selector: #selector(didWake(_:)), name: NSWorkspace.didWakeNotification, object: nil)
-            if state.pending != nil { show(.attention, "Recovery required", "Review the interrupted sync before continuing.") }
-            else if state.committed.folderUUID == nil { show(.attention, "First sync needs review", "Choose Sync Now to review the first sync.") }
-            else { check() }
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenUnlocked(_:)), name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(screenLocked(_:)), name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+            loadStateAndResume()
         } catch {
             show(.stopped, "Cannot start", error.localizedDescription)
         }
@@ -126,21 +131,57 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func openSettings() {
-        if settingsWindow == nil {
-            let content: AnyView
-            if let updates {
-                content = AnyView(UpdatesSettingsView(updates: updates))
-            } else {
-                content = AnyView(Text("Updates are unavailable.").padding(40))
-            }
-            let window = NSWindow(contentViewController: NSHostingController(rootView: content))
-            window.title = "Settings"
-            window.isReleasedWhenClosed = false
-            window.center()
-            settingsWindow = window
+        showPage(.settings)
+    }
+
+    private var canNavigate: Bool { window.attachedSheet == nil && NSApp.modalWindow == nil }
+
+    private func showPage(_ page: WorkspaceView.Page) {
+        guard canNavigate else { return }
+        navigation.page = page
+        openWindow()
+    }
+
+    @objc private func selectPage(_ sender: NSMenuItem) {
+        if let page = WorkspaceView.Page(rawValue: sender.title) { showPage(page) }
+    }
+
+    @objc private func toggleSidebar() {
+        guard window.isKeyWindow, canNavigate else { return }
+        navigation.toggleSidebar()
+    }
+
+    @objc private func reloadBookmarks() {
+        guard window.isKeyWindow, canNavigate, navigation.page.readsLibrary else { return }
+        loadLibrary()
+    }
+
+    // The AppKit Edit menu falls back here when the SwiftUI icon grid has the selection.
+    private var selectedIconLinks: BookmarkLinkActions? {
+        guard window.isKeyWindow, canNavigate, navigation.page == .folders,
+              UserDefaults.standard.string(forKey: FolderViewMode.preferenceKey) == FolderViewMode.icons.rawValue,
+              !navigation.bookmarkSelection.isEmpty, let items = overview.libraryItems else { return nil }
+        return BookmarkLinkActions(items: items.filter {
+            $0.parentGUID == navigation.folderPath.last && navigation.bookmarkSelection.contains($0.guid)
+        })
+    }
+
+    @objc(copy:) private func copySelectedIcons(_ sender: Any?) { selectedIconLinks?.copyAddresses() }
+
+    func validateMenuItem(_ item: NSMenuItem) -> Bool {
+        switch item.action {
+        case #selector(copySelectedIcons(_:)): return selectedIconLinks?.addresses.isEmpty == false
+        case #selector(selectPage(_:)):
+            item.state = item.title == navigation.page.rawValue ? .on : .off
+            return canNavigate
+        case #selector(openSettings): return canNavigate
+        case #selector(toggleSidebar):
+            item.title = navigation.columns == .detailOnly ? "Show Sidebar" : "Hide Sidebar"
+            return window.isKeyWindow && canNavigate
+        case #selector(reloadBookmarks): return window.isKeyWindow && canNavigate && navigation.page.readsLibrary
+        case #selector(customThreshold): return !busy && canNavigate
+        default: return true
         }
-        settingsWindow?.makeKeyAndOrderFront(nil)
-        NSApp.activate(ignoringOtherApps: true)
     }
 
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
@@ -170,6 +211,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         for (title, action, key) in [("Cut", "cut:", "x"), ("Copy", "copy:", "c"), ("Paste", "paste:", "v"), ("Select All", "selectAll:", "a")] {
             edit.addItem(withTitle: title, action: NSSelectorFromString(action), keyEquivalent: key)
         }
+        let view = submenu("View")
+        for page in WorkspaceView.Page.allCases where page != .settings {
+            view.addItem(withTitle: page.rawValue, action: #selector(selectPage(_:)), keyEquivalent: "").target = self
+        }
+        view.addItem(.separator())
+        let sidebar = view.addItem(withTitle: "Hide Sidebar", action: #selector(toggleSidebar), keyEquivalent: "s")
+        sidebar.target = self
+        sidebar.keyEquivalentModifierMask = [.control, .command]
+        view.addItem(withTitle: "Reload Bookmarks", action: #selector(reloadBookmarks), keyEquivalent: "r").target = self
         let windows = submenu("Window")
         windows.addItem(withTitle: "Open Bookmarker", action: #selector(openWindow), keyEquivalent: "1").target = self
         windows.addItem(withTitle: "Minimize", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
@@ -193,6 +243,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         watcher = nil
+        DistributedNotificationCenter.default().removeObserver(self)
         NSWorkspace.shared.notificationCenter.removeObserver(self)
         if lockFD >= 0 { close(lockFD) }
     }
@@ -215,7 +266,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         // The status, one line of detail, and the action that answers them come first.
         if #available(macOS 14.0, *) { menu.addItem(.sectionHeader(title: status)) } else { note(status) }
         var changes: ChangeSummary?
-        if state.pending == nil, let candidate, candidate.plan.conflicts.isEmpty {
+        if !stateUnavailable, state.pending == nil, let candidate, candidate.plan.conflicts.isEmpty {
             changes = ChangeSummary(safariWrites: candidate.plan.changeCount, linkedItems: candidate.plan.adoptedGUIDs.count)
         }
         if let line = changes?.text ?? detail.split(separator: "\n").first.map(String.init) {
@@ -231,6 +282,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let review: NSMenuItem?
         if writer == nil {
             review = nil
+        } else if stateUnavailable {
+            review = entry("Retry State Access", symbol: "arrow.clockwise", action: #selector(primaryAction))
         } else if state.pending != nil {
             review = entry(recoveryAmbiguous ? "Check Recovery Again…" : "Review Recovery…", symbol: "clock.arrow.circlepath", action: #selector(primaryAction))
         } else if let candidate {
@@ -245,7 +298,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             menu.addItem(review)
         }
         let sync = entry("Sync Now", symbol: "arrow.triangle.2.circlepath", action: #selector(syncNow))
-        sync.isEnabled = !busy && state.pending == nil && writer != nil
+        sync.isEnabled = !busy && !stateUnavailable && state.pending == nil && writer != nil
         menu.addItem(sync)
         menu.addItem(.separator())
         menu.addItem(entry("Open Bookmarker", symbol: "macwindow", action: #selector(openWindow)))
@@ -335,13 +388,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     @objc private func syncNow() {
-        guard !busy, state.pending == nil, writer != nil else { return }
+        guard !busy, !stateUnavailable, state.pending == nil, writer != nil else { return }
         candidate = nil
         check()
     }
     @objc private func primaryAction() {
         guard !busy else { return }
         guard writer != nil else { NSApp.terminate(nil); return }
+        if stateUnavailable { loadStateAndResume(); return }
         if state.pending != nil { recover() }
         else if let candidate, !candidate.plan.conflicts.isEmpty { resolve(candidate) }
         else if let candidate { review(candidate) }
@@ -352,7 +406,38 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         if app?.bundleIdentifier == "com.apple.Safari" { bookmarkEvent() }
     }
 
-    @objc private func didWake(_ notification: Notification) { bookmarkEvent() }
+    @objc private func didWake(_ notification: Notification) {
+        if stateUnavailable { loadStateAndResume() } else { bookmarkEvent() }
+    }
+
+    @objc private func screenLocked(_ notification: Notification) {
+        stateUnavailable = true
+        candidate = nil
+        show(.attention, "Sync paused", StateUnavailable().localizedDescription)
+        refreshMenu()
+    }
+
+    @objc private func screenUnlocked(_ notification: Notification) {
+        if stateUnavailable { loadStateAndResume() }
+    }
+
+    private func loadStateAndResume() {
+        guard writer != nil else { return }
+        guard !busy else { resumeAfterBusy = true; return }
+        do {
+            let previousLibrary = state.library
+            state = try store.load()
+            stateUnavailable = false
+            if previousLibrary != state.library && navigation.page.readsLibrary { loadLibrary() }
+            if state.pending != nil { show(.attention, "Recovery required", "Review the interrupted sync before continuing.") }
+            else if state.committed.folderUUID == nil { show(.attention, "First sync needs review", "Choose Sync Now to review the first sync.") }
+            else { check() }
+        } catch is StateUnavailable {
+            stateUnavailable = true
+            show(.attention, "Sync paused", StateUnavailable().localizedDescription)
+        } catch { writer = nil; fail(error) }
+        refreshMenu()
+    }
 
     private func bookmarkEvent() {
         needsCheck = true
@@ -360,13 +445,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func checkIfNeeded() {
-        guard needsCheck, !busy, candidate == nil, state.pending == nil,
+        guard needsCheck, !busy, !stateUnavailable, candidate == nil, state.pending == nil,
               state.committed.folderUUID != nil, writer != nil else { return }
         check()
     }
 
     private func check() {
-        guard !busy, state.pending == nil, writer != nil else { return }
+        guard !busy, !stateUnavailable, state.pending == nil, writer != nil else { return }
         needsCheck = false
         busy = true; show(.working, "Checking bookmarks"); refreshMenu()
         let previous = state.committed, threshold = self.threshold, writer = self.writer!, library = state.library
@@ -385,6 +470,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 switch result {
                 case .failure(let error): self.fail(error)
                 case .success(let candidate):
+                    guard !self.stateUnavailable else { self.refreshMenu(); return }
                     if !candidate.plan.conflicts.isEmpty {
                         let count = candidate.plan.conflicts.count
                         // A conflict without an item is a missing or changed former sync folder. Keep Both cannot resolve it.
@@ -453,23 +539,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func inspectCleanup(_ id: UUID) {
         guard !busy, window.attachedSheet == nil, let batch = state.library.history.first(where: { $0.id == id }) else { return }
-        let changes = state.library.changes(for: id)
-        let folders = state.committed.entries.mapValues { $0.lastSynced.title }
-        func details(_ item: ChromeItem) -> [ChangePreviewRow.Detail] {
-            var result = [ChangePreviewRow.Detail(label: "Title", value: item.title)]
-            if let url = item.url { result.append(.init(label: "Address", value: url)) }
-            result.append(.init(label: "Folder", value: item.parentGUID.map { folders[$0] ?? "Unknown folder" } ?? "Safari Favorites"))
-            result.append(.init(label: "Position", value: String(item.index + 1)))
-            return result
-        }
-        let rows = changes.compactMap { change -> ChangePreviewRow? in
-            guard let item = change.after ?? change.before else { return nil }
-            let folder = item.kind == .folder
-            return ChangePreviewRow(id: item.guid, group: change.after == nil ? "Delete" : change.before == nil ? "Create" : "Update",
-                                    systemImage: folder ? "folder" : "bookmark", typeName: folder ? "Folder" : "Bookmark",
-                                    title: item.title, subtitle: item.url ?? "Folder", previous: change.before.map(details) ?? [],
-                                    proposed: change.after.map(details) ?? [])
-        }
+        let rows = ChangePreviewRow.cleanupRows(library: state.library, id: id)
         readOnlyPreview = true
         busy = true; refreshMenu()
         presentPreview(title: batch.name, summary: batch.date.formatted(), rows: rows, applyTitle: nil) { _ in
@@ -484,7 +554,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func planCleanup(title: String, isUndo: Bool = false, edit: @escaping (inout CleanupLibrary, [ChromeItem], Data) throws -> Void) {
-        guard !busy, state.pending == nil, let writer else { return }
+        guard !busy, !stateUnavailable, state.pending == nil, let writer else { return }
         let previous = state.committed, library = state.library, limit = threshold, previousStatus = displayStatus
         busy = true
         show(.working, "Preparing review"); refreshMenu()
@@ -570,7 +640,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func review(_ candidate: Candidate, previousStatus: DisplayStatus? = nil) {
         guard !busy, window.attachedSheet == nil else { return }
-        let rows = ChangePreviewRow.rows(plan: candidate.plan, previous: state.committed, snapshot: candidate.snapshot)
+        var rows = ChangePreviewRow.rows(plan: candidate.plan, previous: state.committed, snapshot: candidate.snapshot)
+        if let proposed = candidate.proposedCleanup {
+            do {
+                let raw = try ChromeBookmarks.parse(candidate.chromeData)
+                var preview = CleanupLibrary()
+                try preview.record(before: state.library.effective(raw), after: proposed.effective(raw), name: "Review")
+                if let id = preview.history.first?.id { rows += ChangePreviewRow.cleanupRows(library: preview, id: id) }
+            } catch {
+                alert(title: "Cannot Prepare Cleanup", text: errorMessage(error))
+                return
+            }
+        }
         var summary = candidate.plan.migratesLegacyFolder
             ? "Move previously synced bookmarks directly into Safari Favorites."
             : "Sync Chrome Profile 1 directly into Safari Favorites, keeping the same folders and bookmark order."
@@ -650,6 +731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 
     private func apply(_ candidate: Candidate, previousStatus: DisplayStatus? = nil) {
+        guard !stateUnavailable, state.pending == nil, writer != nil else { return }
         guard let request = candidate.plan.applyRequest else {
             // Linking existing items and undoing inactive overrides can change only the saved state.
             busy = true; show(.working, "Saving sync state"); refreshMenu()
@@ -660,6 +742,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                           try writer.snapshot().revision == candidate.snapshot.revision else {
                         throw AppError.message("Bookmarks changed after review. Preview the operation again.")
                     }
+                    _ = try store.load()
                     var saved = old
                     if let library = candidate.proposedCleanup { saved.cleanup = library }
                     saved.committed = candidate.plan.proposedState
@@ -674,7 +757,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                         self.show(.ok, "Sync state saved", "The Safari bookmarks already match.")
                         if self.loadedChrome != nil { self.loadLibrary() }
                         self.refreshMenu()
-                    case .failure(let error): self.applyError(error, candidate: candidate, previousStatus: previousStatus)
+                    case .failure(let error):
+                        if error is StateUnavailable {
+                            self.stateUnavailable = true; self.candidate = nil
+                            self.show(.attention, "Sync paused", StateUnavailable().localizedDescription); self.refreshMenu()
+                        } else { self.applyError(error, candidate: candidate, previousStatus: previousStatus) }
                     }
                 }
             }
@@ -698,10 +785,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 guard try readChrome() == candidate.chromeData else {
                     throw AppError.message("Chrome bookmarks changed after review. Check again.")
                 }
+                _ = try store.load()
                 var pending = old
                 pending.pending = PendingTransaction(beforeRevision: candidate.snapshot.revision, previous: old.committed,
                                                      proposed: candidate.plan.proposedState, request: request, proposedCleanup: candidate.proposedCleanup)
                 try store.save(pending)
+                // Do not start the writer if protection made the pending record unreadable.
+                _ = try store.load()
                 let response: WriterResponse
                 do { response = try writer.send(request) }
                 catch let refusal as WriterRefusal {
@@ -721,7 +811,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 case .success(let saved): self.state = saved; self.candidate = nil; if self.loadedChrome != nil { self.loadLibrary() }; self.show(.ok, "Saved to Safari on this Mac", "Last synced: \(Date().formatted()).")
                 case .failure(let error):
                     do { self.state = try store.load() }
-                    catch { self.writer = nil; self.fail(error); return }
+                    catch is StateUnavailable {
+                        self.stateUnavailable = true
+                        self.candidate = nil
+                        self.show(.attention, "Sync paused", StateUnavailable().localizedDescription)
+                        self.refreshMenu(); return
+                    } catch { self.writer = nil; self.fail(error); return }
                     if self.state.pending != nil {
                         self.show(.attention, "Recovery required", self.errorMessage(error) + "\nReview the interrupted sync before continuing.")
                     } else {
@@ -759,7 +854,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     switch match {
                     case .unchanged:
                         approved = self.confirm(title: "Discard the Interrupted Sync?",
-                                                consequence: "Safari bookmarks still have the revision from before the interrupted sync. Bookmarker clears the pending transaction. Choose Sync Now when you want to check again.",
+                                                consequence: "The managed Safari bookmarks still match the state before the interrupted sync, and proposed new items are absent. Bookmarker clears the pending transaction. Choose Sync Now when you want to check again.",
                                                 accept: "Discard Pending Sync")
                     case .matchesProposed:
                         approved = self.confirm(title: "Accept the Interrupted Sync?",

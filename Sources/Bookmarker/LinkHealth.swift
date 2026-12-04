@@ -75,7 +75,7 @@ struct LinkHealthChecker {
             default: return .temporary
             }
         } catch {
-            if Task.isCancelled || (error as? URLError)?.code == .cancelled { throw CancellationError() }
+            try Task.checkCancellation()
             guard let code = (error as? URLError)?.code else { return .temporary }
             if code == .userCancelledAuthentication { return .restricted }
             return Self.connectionFailures.contains(code) ? .unreachable : .temporary
@@ -202,6 +202,8 @@ final class HealthSessionDelegate: NSObject, URLSessionDataDelegate {
         if challenge.protectionSpace.authenticationMethod == NSURLAuthenticationMethodServerTrust {
             completionHandler(.performDefaultHandling, nil)
         } else {
+            // Declining a credential challenge can otherwise surface as a generic cancelled request.
+            finish(.failure(URLError(.userCancelledAuthentication)), task: task)
             completionHandler(.cancelAuthenticationChallenge, nil)
         }
     }
@@ -346,7 +348,9 @@ struct HealthView: View {
             }
             .tableStyle(.inset(alternatesRowBackgrounds: false))
             .copyable(selected.isEmpty ? [] : [selected.compactMap(\.url).joined(separator: "\n")])
-            .contextMenu(forSelectionType: String.self) { ids in rowMenu(ids) }
+            .contextMenu(forSelectionType: String.self) { ids in
+                BookmarkLinkActions(items: items.filter { ids.contains($0.guid) })
+            }
             .overlay {
                 if rows.isEmpty {
                     WorkspaceMessage.search(query: model.search, empty: "No bookmarks to check", noMatches: "No matching bookmarks")
@@ -358,28 +362,6 @@ struct HealthView: View {
         .onChange(of: items) { newItems in model.keepVisibleSelection(newItems) }
         .onChange(of: model.search) { _ in model.keepVisibleSelection(items) }
         .onAppear { model.keepVisibleSelection(items) }
-        .onDisappear { model.cancel() }
-    }
-
-    /// Opens and copies only. The menu has no command that changes or deletes a bookmark.
-    @ViewBuilder private func rowMenu(_ ids: Set<String>) -> some View {
-        let chosen = items.filter { ids.contains($0.guid) }
-        let links = chosen.compactMap { $0.url.flatMap(URL.init(string:)) }.filter(LinkHealthChecker.allowed)
-        let addresses = chosen.compactMap(\.url)
-        let openTitle = links.count > 1 ? "Open \(links.count) Links" : "Open Link"
-        let copyTitle = addresses.count > 1 ? "Copy \(addresses.count) Addresses" : "Copy Address"
-        if !ids.isEmpty {
-            // Only web addresses open, and only a few at a time.
-            Button(openTitle) {
-                for link in links { NSWorkspace.shared.open(link) }
-            }
-            .disabled(links.isEmpty || links.count > 10)
-            Button(copyTitle) {
-                NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(addresses.joined(separator: "\n"), forType: .string)
-            }
-            .disabled(addresses.isEmpty)
-        }
     }
 
     private func footer(_ selected: [ChromeItem], shown: String) -> some View {
@@ -442,6 +424,38 @@ private struct HealthStatusLabel: View {
         case .broken: return Color(nsColor: .systemRed)
         case .temporary, .restricted, .unreachable: return Color(nsColor: .systemOrange)
         case .unsupported: return .secondary
+        }
+    }
+}
+
+/// Commands act only on the bookmark rows the user chose.
+struct BookmarkLinkActions: View {
+    let addresses: [String]
+    private let links: [URL]
+
+    init(items: [ChromeItem]) {
+        addresses = items.compactMap(\.url)
+        links = addresses.compactMap(URL.init(string:)).filter(LinkHealthChecker.allowed)
+    }
+
+    var canOpen: Bool { (1...10).contains(links.count) }
+
+    func open() {
+        guard canOpen else { return }
+        for link in links { NSWorkspace.shared.open(link) }
+    }
+
+    func copyAddresses() {
+        guard !addresses.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(addresses.joined(separator: "\n"), forType: .string)
+    }
+
+    var body: some View {
+        if !addresses.isEmpty {
+            Button(links.count > 1 ? "Open \(links.count) Links" : "Open Link", action: open)
+                .disabled(!canOpen)
+            Button(addresses.count > 1 ? "Copy \(addresses.count) Addresses" : "Copy Address", action: copyAddresses)
         }
     }
 }
