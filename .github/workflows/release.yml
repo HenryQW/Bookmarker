@@ -11,6 +11,9 @@ permissions:
 jobs:
   build:
     runs-on: xcode-27
+    concurrency:
+      group: bookmarker-build-${{ github.ref_type == 'tag' && 'stable' || github.run_id }}
+      queue: max
     permissions:
       contents: write
     outputs:
@@ -87,9 +90,8 @@ jobs:
           ARCHIVE="Bookmarker-$BUILD_VERSION.dmg"
           if [ "$DRAFT" = true ]; then
             gh release upload "$GITHUB_REF_NAME" "build/$ARCHIVE" build/appcast.xml --clobber
-            git fetch --no-tags origin 'refs/tags/*:refs/release-check/*'
-            NEWEST=$(git for-each-ref --sort=-version:refname --format='%(refname:strip=2)' refs/release-check | awk '/^(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$/ && !found {print; found=1}')
-            if [ "$GITHUB_REF_NAME" = "$NEWEST" ]; then LATEST=true; else LATEST=false; fi
+            set -o pipefail
+            LATEST=$(gh api --paginate 'repos/{owner}/{repo}/releases?per_page=100' --jq '.[] | select(.draft == false and .prerelease == false) | .tag_name' | python3 scripts/stable-latest.py "$GITHUB_REF_NAME")
             gh release edit "$GITHUB_REF_NAME" --draft=false --latest="$LATEST"
           else
             gh release download "$GITHUB_REF_NAME" --pattern "$ARCHIVE" --pattern appcast.xml --dir build --clobber

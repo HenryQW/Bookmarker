@@ -31,12 +31,24 @@ class ReleaseTests(unittest.TestCase):
             self.assertIn('BUILD_VERSION=1.2.3.1\n', (repo / 'env').read_text())
             self.assertIn('MARKETING_VERSION=1.2.3.1 beta (', (repo / 'env').read_text())
             (repo / 'env').unlink()
+            (repo / 'build/notes.md').write_text('preserve local notes')
+            run('bash', str(ROOT / 'scripts/version.sh'), '--env-only', cwd=repo, env=env)
+            self.assertIn('BUILD_VERSION=1.2.3.1\n', (repo / 'env').read_text())
+            self.assertEqual((repo / 'build/notes.md').read_text(), 'preserve local notes')
+            (repo / 'env').unlink()
             run('git', 'tag', '1.2.4', cwd=repo)
             env.update(GITHUB_REF_TYPE='tag', GITHUB_REF_NAME='1.2.4')
             run('bash', str(ROOT / 'scripts/version.sh'), cwd=repo, env=env)
             self.assertEqual((repo / 'env').read_text(), 'BUILD_VERSION=1.2.4\nMARKETING_VERSION=1.2.4\n')
             env['GITHUB_REF_NAME'] = '1.2.4-evil'
             self.assertNotEqual(run('bash', str(ROOT / 'scripts/version.sh'), cwd=repo, env=env, check=False).returncode, 0)
+
+    def test_latest_uses_published_releases_not_unpublished_tags(self):
+        command = ('python3', str(ROOT / 'scripts/stable-latest.py'), '1.2.4')
+        result = subprocess.run(command, input='1.2.3\n', text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), 'true')
+        result = subprocess.run(command, input='1.2.5\n1.2.3\n', text=True, capture_output=True, check=True)
+        self.assertEqual(result.stdout.strip(), 'false')
 
     def test_beta_publishes_archive_before_feed_and_stops_on_failure(self):
         with tempfile.TemporaryDirectory() as directory:

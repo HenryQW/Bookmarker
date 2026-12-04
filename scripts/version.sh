@@ -20,6 +20,7 @@ fi
   printf 'BUILD_VERSION=%s\n' "$VERSION"
   printf 'MARKETING_VERSION=%s\n' "$MARKETING_VERSION"
 } >> "${GITHUB_ENV:?}"
+if [[ ${1:-} == --env-only ]]; then exit 0; fi
 mkdir -p build
 if [[ -n $PREVIOUS ]]; then
   git log --no-merges --format='- %s' "$PREVIOUS..HEAD" > build/notes.md

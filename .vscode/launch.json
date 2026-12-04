@@ -8,7 +8,7 @@
       "name": "Debug Bookmarker",
       "target": "Bookmarker",
       "configuration": "debug",
-      "preLaunchTask": "swift: Build Debug Bookmarker"
+      "preLaunchTask": "Build Debug Bookmarker and writer"
     },
     {
       "type": "swift",
