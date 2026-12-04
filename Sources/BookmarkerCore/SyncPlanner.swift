@@ -171,19 +171,44 @@ public enum SyncPlanner {
         }
         // Reorder managed siblings while keeping unmanaged siblings in their relative order.
         let groups = Dictionary(grouping: chrome, by: { destination($0) })
+        let changed = Set(operations.map(\.uuid))
         for parent in groups.keys.sorted() {
             let desired = groups[parent]!.sorted { $0.index < $1.index }.map { entries[$0.guid]!.safariUUID }
             let desiredSet = Set(desired)
-            var managed = children[parent, default: []].filter(desiredSet.contains)
-            for (position, uuid) in desired.enumerated() {
-                guard managed[position] != uuid else { continue }
-                let before = managed[position]
+            let managed = children[parent, default: []].filter(desiredSet.contains)
+            guard desired != managed else { continue }
+            let positions = Dictionary(uniqueKeysWithValues: desired.enumerated().map { ($0.element, $0.offset) })
+            // Keep a longest increasing subsequence of the current managed order.
+            var tree = Array(repeating: -1, count: managed.count + 1)
+            var lengths = Array(repeating: 0, count: managed.count)
+            var scores = Array(repeating: 0, count: managed.count)
+            var previous = Array(repeating: -1, count: managed.count)
+            func better(_ lhs: Int, _ rhs: Int) -> Int {
+                if lhs < 0 { return rhs }; if rhs < 0 { return lhs }
+                if lengths[lhs] != lengths[rhs] { return lengths[lhs] > lengths[rhs] ? lhs : rhs }
+                return scores[lhs] >= scores[rhs] ? lhs : rhs
+            }
+            for (index, uuid) in managed.enumerated() {
+                var query = positions[uuid]!
+                var best = -1
+                while query > 0 { best = better(best, tree[query]); query -= query & -query }
+                previous[index] = best
+                lengths[index] = (best < 0 ? 0 : lengths[best]) + 1
+                scores[index] = (best < 0 ? 0 : scores[best]) + (changed.contains(uuid) ? 0 : 1)
+                var update = positions[uuid]! + 1
+                while update < tree.count { tree[update] = better(tree[update], index); update += update & -update }
+            }
+            var cursor = -1, query = managed.count
+            while query > 0 { cursor = better(cursor, tree[query]); query -= query & -query }
+            var kept = Set<String>()
+            while cursor >= 0 { kept.insert(managed[cursor]); cursor = previous[cursor] }
+            for position in desired.indices.reversed() where !kept.contains(desired[position]) {
+                let uuid = desired[position]
                 remove(uuid, parent: parent)
-                let index = children[parent]!.firstIndex(of: before)!
+                let index = position + 1 < desired.count
+                    ? children[parent]!.firstIndex(of: desired[position + 1])! : children[parent, default: []].count
                 operations.append(WriterOperation(type: .move, uuid: uuid, parentUUID: parent, index: index))
                 insert(uuid, parent: parent, index: index)
-                managed.remove(at: managed.firstIndex(of: uuid)!)
-                managed.insert(uuid, at: position)
             }
         }
         let proposed = SyncState(folderUUID: folderUUID, entries: Dictionary(uniqueKeysWithValues: chrome.map {
@@ -233,7 +258,7 @@ public enum SyncPlanner {
         }
     }
 
-    private static func validateSafari(_ snapshot: SafariSnapshot) throws {
+    static func validateSafari(_ snapshot: SafariSnapshot) throws {
         guard !snapshot.revision.isEmpty else { throw SyncError.invalidSnapshot("Missing revision") }
         guard let folder = snapshot.folderUUID else { throw SyncError.invalidSnapshot("Missing Favorites UUID") }
         guard validUUID(folder) else { throw SyncError.invalidSnapshot("Invalid folder UUID") }
@@ -260,7 +285,7 @@ public enum SyncPlanner {
         }
     }
 
-    private static func validateState(_ state: SyncState) throws {
+    static func validateState(_ state: SyncState) throws {
         guard state.folderUUID.map(validUUID) ?? state.entries.isEmpty else { throw SyncError.invalidState("Invalid destination UUID") }
         guard Set(state.entries.values.map(\.safariUUID)).count == state.entries.count,
               state.entries.values.allSatisfy({ validUUID($0.safariUUID) && $0.safariUUID != state.folderUUID }),

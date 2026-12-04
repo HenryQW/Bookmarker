@@ -232,3 +232,41 @@ extension CleanupLibraryTests {
         #expect(library.history.isEmpty)
     }
 }
+
+extension CleanupLibraryTests {
+    @Test func duplicateRetainsSurvivorWhenChosenCopyDisappearsAndOldRecordsAreConservative() throws {
+        let first = item(a, 0, "Keep"), second = item(b, 1, "Suppress")
+        var library = CleanupLibrary()
+        try library.record(before: [first, second], after: [first], name: "Duplicates")
+        var remaining = second; remaining.index = 0
+        #expect(try library.effective([remaining]) == [remaining])
+        var changedFirst = first; changedFirst.url = "https://other.example"
+        #expect(try library.effective([changedFirst, second]).count == 2)
+        let encoded = try JSONEncoder().encode(library)
+        var object = try #require(JSONSerialization.jsonObject(with: encoded) as? [String: Any])
+        var batches = try #require(object["batches"] as? [[String: Any]])
+        var changes = try #require(batches[0]["changes"] as? [[String: Any]])
+        for index in changes.indices { changes[index].removeValue(forKey: "duplicateSurvivors") }
+        batches[0]["changes"] = changes; object["batches"] = batches
+        let old = try JSONDecoder().decode(CleanupLibrary.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(try old.effective([remaining]) == [remaining])
+        #expect(try old.effective([first, second]) == [first])
+        var tracked = first
+        tracked.url = (first.url ?? "") + "?utm_source=campaign"
+        #expect(try old.effective([tracked, second]) == [tracked])
+    }
+}
+
+extension CleanupLibraryTests {
+    @Test func duplicateWithAddressCleanupStillSuppressesWhenRetainedCopySortsFirst() throws {
+        let first = item(a, 0, "Keep", url: "https://example.com/?utm_source=x")
+        let second = item(b, 1, "Suppress", url: "https://example.com/")
+        var cleaned = first; cleaned.url = "https://example.com/"
+        var library = CleanupLibrary()
+        try library.record(before: [first, second], after: [cleaned], name: "Cleanup")
+        #expect(try library.effective([first, second]) == [cleaned])
+        var retagged = first
+        retagged.url = "https://example.com/?utm_source=y"
+        #expect(try library.effective([retagged, second]).map(\.guid) == [first.guid])
+    }
+}

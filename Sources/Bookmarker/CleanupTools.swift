@@ -55,26 +55,7 @@ struct CleanupOptions: Equatable {
 
 enum CleanupTools {
     // Leave URLs with recognized signing and authentication parameters byte-for-byte intact.
-    static func stripTracking(_ url: String) -> String {
-        guard let components = URLComponents(string: url),
-              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
-              components.host != nil, let query = components.percentEncodedQuery else { return url }
-        let parts = query.split(separator: "&", omittingEmptySubsequences: false)
-        let names = parts.map { part -> String in
-            let raw = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
-            return (raw.removingPercentEncoding ?? raw).lowercased()
-        }
-        let sensitive = ["sign", "sig", "token", "auth", "key", "credential", "expires", "expiry", "policy", "hmac", "hash", "secret", "session", "jwt", "oauth", "saml", "assertion", "ticket", "state", "code", "x-amz-", "x-goog-", "x-ms-"]
-        let sensitiveNames: Set<String> = ["exp", "se", "sp", "st", "mac"]
-        guard !names.contains(where: { name in sensitiveNames.contains(name) || sensitive.contains(where: { name.contains($0) }) }) else { return url }
-        let tracking: Set<String> = ["fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid", "yclid"]
-        let kept = zip(parts, names).filter { !($0.1.hasPrefix("utm_") || tracking.contains($0.1)) }.map { String($0.0) }
-        guard kept.count != parts.count else { return url }
-        // Work on the original string to avoid normalizing escapes, ports, or fragments.
-        guard let question = url.firstIndex(of: "?"), url[..<question].firstIndex(of: "#") == nil else { return url }
-        let fragment = url[question...].firstIndex(of: "#").map { String(url[$0...]) } ?? ""
-        return String(url[..<question]) + (kept.isEmpty ? "" : "?" + kept.joined(separator: "&")) + fragment
-    }
+    static func stripTracking(_ url: String) -> String { CleanupLibrary.stripTracking(url) }
 
     static func cleanTitle(_ title: String) -> String {
         var value = title.split(whereSeparator: { $0.isWhitespace }).joined(separator: " ")

@@ -23,6 +23,10 @@ struct StoredState: Codable {
     }
 }
 
+struct StateUnavailable: LocalizedError {
+    var errorDescription: String? { "The saved state is temporarily inaccessible. Unlock the Mac or check file access, then retry." }
+}
+
 enum AppError: LocalizedError {
     case message(String)
     var errorDescription: String? {
@@ -130,6 +134,7 @@ struct StateStore {
     func load() throws -> StoredState {
         do { return try JSONDecoder().decode(StoredState.self, from: Data(contentsOf: file)) }
         catch let error as CocoaError where error.code == .fileReadNoSuchFile { return StoredState() }
+        catch let error as CocoaError where error.code == .fileReadNoPermission { throw StateUnavailable() }
         catch { throw AppError.message("Cannot read saved sync state: \(error.localizedDescription). Restore the state file before syncing.") }
     }
     func save(_ state: StoredState) throws {
@@ -147,27 +152,40 @@ enum RecoveryMatch: Equatable {
 
 func recoveryMatch(_ pending: PendingTransaction, snapshot: SafariSnapshot) -> RecoveryMatch {
     if snapshot.revision == pending.beforeRevision { return .unchanged }
-    let removed = Set(pending.request.operations.filter { $0.type == .delete }.map(\.uuid))
-    guard removed.isDisjoint(with: snapshot.items.map(\.uuid)) else { return .ambiguous }
-    do {
+    func matches(_ state: SyncState) -> Bool {
         var target = snapshot
-        if let wrapper = pending.proposed.folderUUID, wrapper != snapshot.folderUUID {
+        if let wrapper = state.folderUUID, wrapper != snapshot.folderUUID {
             // The old writer reported only the descendants of its wrapper. Reconstruct that view
             // when reconciling a transaction from before the direct Favorites layout.
             guard let node = snapshot.items.first(where: { $0.uuid == wrapper }), node.kind == .folder,
-                  node.parentUUID == snapshot.folderUUID else { return .ambiguous }
+                  node.parentUUID == snapshot.folderUUID else { return false }
             let children = Dictionary(grouping: snapshot.items, by: \.parentUUID)
             var descendants = [SafariItem](), pendingIDs = [wrapper], visited = Set<String>()
             while let id = pendingIDs.popLast() {
-                guard visited.insert(id).inserted else { return .ambiguous }
+                guard visited.insert(id).inserted else { return false }
                 let nested = children[id] ?? []
                 descendants += nested
                 pendingIDs += nested.filter { $0.kind == .folder }.map(\.uuid)
             }
             target = SafariSnapshot(revision: snapshot.revision, folderUUID: wrapper, items: descendants)
         }
-        let plan = try SyncPlanner.plan(chrome: pending.proposed.entries.values.map(\.lastSynced), safari: target,
-                                       state: pending.proposed, initialSyncConfirmed: false, changeThreshold: 0)
-        return plan.conflicts.isEmpty && plan.applyRequest == nil ? .matchesProposed : .ambiguous
-    } catch { return .ambiguous }
+        guard let plan = try? SyncPlanner.plan(chrome: state.entries.values.map(\.lastSynced), safari: target,
+                                               state: state, initialSyncConfirmed: false, changeThreshold: 0) else { return false }
+        return plan.conflicts.isEmpty && plan.applyRequest == nil
+    }
+
+    let present = Set(snapshot.items.map(\.uuid))
+    let created = Set(pending.request.operations.filter { $0.type == .create }.map(\.uuid))
+    if created.isDisjoint(with: present) {
+        if matches(pending.previous) { return .unchanged }
+        // On a create-only first sync there are no managed bookmarks to compare.
+        // A legacy writer may also create its wrapper, outside the operations list.
+        if pending.previous.folderUUID == nil, pending.previous.entries.isEmpty, !created.isEmpty,
+           created.count == pending.request.operations.count, !pending.request.createFolder,
+           pending.request.folderUUID == snapshot.folderUUID,
+           created == Set(pending.proposed.entries.values.map(\.safariUUID)) { return .unchanged }
+    }
+    let removed = Set(pending.request.operations.filter { $0.type == .delete }.map(\.uuid))
+    guard removed.isDisjoint(with: present) else { return .ambiguous }
+    return matches(pending.proposed) ? .matchesProposed : .ambiguous
 }

@@ -25,10 +25,14 @@ public struct CleanupLibrary: Codable, Equatable, Sendable {
     private struct Change: Codable, Equatable, Sendable {
         var before: ChromeItem?
         var after: ChromeItem?
+        // Nil denotes an older record whose purpose is unknown.
+        var duplicateSurvivors: [ChromeItem]? = nil
     }
     private struct Batch: Codable, Equatable, Sendable {
         var entry: HistoryEntry
         var changes: [Change]
+        var beforePaths: [String: String]? = nil
+        var afterPaths: [String: String]? = nil
 
         var visibleChanges: [Change] {
             var outgoing: [String?: [Int]] = [:]
@@ -75,6 +79,27 @@ public struct CleanupLibrary: Codable, Equatable, Sendable {
 
     public init() {}
 
+    public static func stripTracking(_ url: String) -> String {
+        guard let components = URLComponents(string: url),
+              let scheme = components.scheme?.lowercased(), ["http", "https"].contains(scheme),
+              components.host != nil, let query = components.percentEncodedQuery else { return url }
+        let parts = query.split(separator: "&", omittingEmptySubsequences: false)
+        let names = parts.map { part -> String in
+            let raw = part.split(separator: "=", maxSplits: 1, omittingEmptySubsequences: false).first.map(String.init) ?? ""
+            return (raw.removingPercentEncoding ?? raw).lowercased()
+        }
+        let sensitive = ["sign", "sig", "token", "auth", "key", "credential", "expires", "expiry", "policy", "hmac", "hash", "secret", "session", "jwt", "oauth", "saml", "assertion", "ticket", "state", "code", "x-amz-", "x-goog-", "x-ms-"]
+        let sensitiveNames: Set<String> = ["exp", "se", "sp", "st", "mac"]
+        guard !names.contains(where: { name in sensitiveNames.contains(name) || sensitive.contains(where: { name.contains($0) }) }) else { return url }
+        let tracking: Set<String> = ["fbclid", "gclid", "dclid", "msclkid", "mc_cid", "mc_eid", "igshid", "yclid"]
+        let kept = zip(parts, names).filter { !($0.1.hasPrefix("utm_") || tracking.contains($0.1)) }.map { String($0.0) }
+        guard kept.count != parts.count else { return url }
+        // Work on the original string to avoid normalizing escapes, ports, or fragments.
+        guard let question = url.firstIndex(of: "?"), url[..<question].firstIndex(of: "#") == nil else { return url }
+        let fragment = url[question...].firstIndex(of: "#").map { String(url[$0...]) } ?? ""
+        return String(url[..<question]) + (kept.isEmpty ? "" : "?" + kept.joined(separator: "&")) + fragment
+    }
+
     /// Applies recorded decisions to a fresh Chrome snapshot without changing it.
     public func effective(_ raw: [ChromeItem]) throws -> [ChromeItem] {
         try Self.validate(raw)
@@ -89,13 +114,39 @@ public struct CleanupLibrary: Codable, Equatable, Sendable {
         try Self.validate(after)
         let old = Dictionary(uniqueKeysWithValues: before.map { ($0.guid, $0) })
         let new = Dictionary(uniqueKeysWithValues: after.map { ($0.guid, $0) })
+        let removedKeys = Set(before.compactMap { item -> String? in
+            guard new[item.guid] == nil, let url = item.url else { return nil }
+            return Self.stripTracking(url)
+        })
+        var retainedByAddress = [String: [ChromeItem]]()
+        if !removedKeys.isEmpty {
+            for item in before where new[item.guid] != nil {
+                guard let url = item.url else { continue }
+                let key = Self.stripTracking(url)
+                if removedKeys.contains(key) { retainedByAddress[key, default: []].append(item) }
+            }
+        }
         let ids = Set(old.keys).union(new.keys).sorted()
         let changes = ids.compactMap { id -> Change? in
             guard old[id] != new[id] else { return nil }
-            return Change(before: old[id], after: new[id])
+            let removed = old[id]
+            let survivors: [ChromeItem]? = removed.flatMap { item in
+                guard new[id] == nil, item.kind == .bookmark, let url = item.url else { return nil }
+                return retainedByAddress[Self.stripTracking(url)] ?? []
+            }
+            return Change(before: old[id], after: new[id], duplicateSurvivors: survivors)
         }
         guard !changes.isEmpty else { return }
-        batches.append(Batch(entry: HistoryEntry(id: UUID(), name: name, date: Date()), changes: changes))
+        func paths(_ items: [ChromeItem]) -> [String: String] {
+            let nodes = Dictionary(uniqueKeysWithValues: items.map { ($0.guid, $0) })
+            return Dictionary(uniqueKeysWithValues: items.filter { old[$0.guid] != new[$0.guid] }.map { item in
+                var names = [String](), parent = item.parentGUID
+                while let id = parent, let folder = nodes[id] { names.append(folder.title); parent = folder.parentGUID }
+                return (item.guid, (["Safari Favorites"] + names.reversed()).joined(separator: " / "))
+            })
+        }
+        batches.append(Batch(entry: HistoryEntry(id: UUID(), name: name, date: Date()), changes: changes,
+                             beforePaths: paths(before), afterPaths: paths(after)))
     }
 
     /// Removes one batch and rebases later field changes against the current source.
@@ -182,11 +233,17 @@ public struct CleanupLibrary: Codable, Equatable, Sendable {
     }
 
     private static func apply(_ batch: Batch, to input: [ChromeItem]) throws -> [ChromeItem] {
-        var items = Dictionary(uniqueKeysWithValues: input.map { ($0.guid, $0) })
+        let original = Dictionary(uniqueKeysWithValues: input.map { ($0.guid, $0) })
+        var items = original
         var order = input.map(\.guid)
         let addedFolders = Set(batch.changes.compactMap { change in
             change.before == nil && change.after?.kind == .folder ? change.after?.guid : nil
         })
+        let exclusions = Set(batch.changes.compactMap { $0.after == nil ? $0.before?.guid : nil })
+        let needsLegacyLookup = batch.changes.contains { $0.after == nil && $0.before?.kind == .bookmark && $0.duplicateSurvivors == nil }
+        let legacyAddresses = needsLegacyLookup ? Set(input.compactMap { item in
+            exclusions.contains(item.guid) ? nil : item.url.map(stripTracking)
+        }) : []
         var positioned = Set<String>()
         var changedIDs = Set<String>()
         for change in batch.changes {
@@ -203,7 +260,17 @@ public struct CleanupLibrary: Codable, Equatable, Sendable {
             case (let before?, nil):
                 guard let current = items[before.guid] else { continue }
                 // An edited or moved source item is no longer the item the user removed.
-                if current.kind == before.kind && current.title == before.title && current.url == before.url && current.parentGUID == before.parentGUID {
+                let survivorIsPresent: Bool
+                if let survivors = change.duplicateSurvivors {
+                    survivorIsPresent = survivors.isEmpty || survivors.contains { survivor in
+                        guard let actual = original[survivor.guid] else { return false }
+                        return actual.kind == .bookmark && actual.url.map(stripTracking) == survivor.url.map(stripTracking)
+                    }
+                } else if before.kind == .bookmark {
+                    // Old records did not identify retained duplicates. Do not hide the last copy.
+                    survivorIsPresent = before.url.map { legacyAddresses.contains(stripTracking($0)) } ?? false
+                } else { survivorIsPresent = true }
+                if survivorIsPresent && current.kind == before.kind && current.title == before.title && current.url == before.url && current.parentGUID == before.parentGUID {
                     items.removeValue(forKey: before.guid)
                 }
             case (let before?, let after?):
@@ -250,5 +317,12 @@ public struct CleanupLibrary: Codable, Equatable, Sendable {
 extension CleanupLibrary {
     public func changes(for id: UUID) -> [(before: ChromeItem?, after: ChromeItem?)] {
         batches.first { $0.entry.id == id }?.visibleChanges.map { ($0.before, $0.after) } ?? []
+    }
+}
+
+extension CleanupLibrary {
+    public func paths(for id: UUID, guid: String) -> (before: String?, after: String?) {
+        guard let batch = batches.first(where: { $0.entry.id == id }) else { return (nil, nil) }
+        return (batch.beforePaths?[guid], batch.afterPaths?[guid])
     }
 }

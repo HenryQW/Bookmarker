@@ -5,6 +5,8 @@ extension SyncPlanner {
     /// A missing or replaced destination requires restoring the destination first.
     public static func keepingSafariCopies(chrome: [ChromeItem], safari: SafariSnapshot, state: SyncState,
                                           conflicts: [SyncConflict], changeThreshold: Int) throws -> SyncPlan {
+        try validateSafari(safari)
+        try validateState(state)
         let root = safari.folderUUID
         let legacy = state.folderUUID.flatMap { id in safari.items.first { $0.uuid == id } }
         guard let folder = state.folderUUID, let root, !conflicts.isEmpty,
@@ -24,6 +26,22 @@ extension SyncPlanner {
                     released.insert(id)
                 }
                 parent = entry.lastSynced.parentGUID
+            }
+        }
+        // Safari may have moved the released item under a different managed folder.
+        let byUUID = Dictionary(uniqueKeysWithValues: state.entries.map { ($0.value.safariUUID, $0.key) })
+        let safariByUUID = Dictionary(uniqueKeysWithValues: safari.items.map { ($0.uuid, $0) })
+        for guid in Array(released) {
+            var parent = state.entries[guid].flatMap { safariByUUID[$0.safariUUID]?.parentUUID }
+            var seen = Set<String>()
+            while let uuid = parent, seen.insert(uuid).inserted, let node = safariByUUID[uuid] {
+                if let id = byUUID[uuid], let entry = state.entries[id] {
+                    let leavingLegacyRoot = folder != root && entry.lastSynced.parentGUID == nil
+                    if leavingLegacyRoot || chromeByGUID[id] == nil || chromeByGUID[id]?.parentGUID != entry.lastSynced.parentGUID {
+                        released.insert(id)
+                    }
+                }
+                parent = node.parentUUID
             }
         }
         // A released folder and all of its contents remain together in Safari.

@@ -304,3 +304,56 @@ struct BookmarkerCoreTests {
     }
 
 }
+
+extension BookmarkerCoreTests {
+    @Test func rotatingFiftyManagedBookmarksNeedsOneMove() throws {
+        let ids = (0..<50).map { _ in UUID().uuidString }
+        let safariIDs = (0..<50).map { _ in UUID().uuidString }
+        let original = ids.enumerated().map { bookmark($0.element, index: $0.offset, title: "\($0.offset)") }
+        let entries = Dictionary(uniqueKeysWithValues: original.enumerated().map { ($0.element.guid, MappingEntry(safariUUID: safariIDs[$0.offset], lastSynced: $0.element)) })
+        let snapshot = snapshot(original.enumerated().map { safari(safariIDs[$0.offset], parent: a, index: $0.offset, title: $0.element.title) })
+        var desired = Array(original.dropFirst()) + [original[0]]
+        for index in desired.indices { desired[index].index = index }
+        let plan = try SyncPlanner.plan(chrome: desired, safari: snapshot, state: SyncState(folderUUID: a, entries: entries), initialSyncConfirmed: false, changeThreshold: 25)
+        #expect(plan.applyRequest?.operations.count == 1)
+        #expect(plan.applyRequest?.operations.first?.uuid == safariIDs[0])
+        #expect(!plan.requiresReview)
+    }
+
+    @Test func keepBothPreservesCurrentDeletedDestination() throws {
+        let sourceFolder = folder(b, index: 0, title: "Source")
+        let destination = folder(c, index: 1, title: "Destination")
+        let child = bookmark(d, parent: b, index: 0, title: "Child")
+        let state = SyncState(folderUUID: a, entries: [b: MappingEntry(safariUUID: e, lastSynced: sourceFolder), c: MappingEntry(safariUUID: f, lastSynced: destination), d: MappingEntry(safariUUID: g, lastSynced: child)])
+        let snap = snapshot([safari(e, parent: a, index: 0, kind: .folder, title: "Source", url: nil), safari(f, parent: a, index: 1, kind: .folder, title: "Destination", url: nil), safari(g, parent: f, index: 0, title: "Child")])
+        let chrome = [sourceFolder, child]
+        let conflict = try SyncPlanner.plan(chrome: chrome, safari: snap, state: state, initialSyncConfirmed: true, changeThreshold: 25)
+        let resolved = try SyncPlanner.keepingSafariCopies(chrome: chrome, safari: snap, state: state, conflicts: conflict.conflicts, changeThreshold: 25)
+        #expect(resolved.conflicts.isEmpty)
+        #expect(!(resolved.applyRequest?.operations.contains { $0.type == .delete && $0.uuid == f } ?? false))
+    }
+}
+
+extension BookmarkerCoreTests {
+    @Test func reorderPreservesIndependentItemsAndProducesDesiredManagedOrder() throws {
+        let ids = (0..<4).map { _ in UUID().uuidString }
+        let safariIDs = (0..<4).map { _ in UUID().uuidString }
+        let independent = [UUID().uuidString, UUID().uuidString]
+        let original = ids.enumerated().map { bookmark($0.element, index: $0.offset, title: "\($0.offset)") }
+        let entries = Dictionary(uniqueKeysWithValues: original.enumerated().map { ($0.element.guid, MappingEntry(safariUUID: safariIDs[$0.offset], lastSynced: $0.element)) })
+        var order = [safariIDs[0], independent[0], safariIDs[1], safariIDs[2], independent[1], safariIDs[3]]
+        let items = order.enumerated().map { position, id in
+            safari(id, parent: a, index: position, title: safariIDs.firstIndex(of: id).map(String.init) ?? "Local")
+        }
+        let permutation = [2, 0, 3, 1]
+        let desired = permutation.enumerated().map { position, index in var item = original[index]; item.index = position; return item }
+        let plan = try SyncPlanner.plan(chrome: desired, safari: snapshot(items), state: SyncState(folderUUID: a, entries: entries), initialSyncConfirmed: false, changeThreshold: 25)
+        for operation in try #require(plan.applyRequest).operations {
+            #expect(operation.type == .move)
+            order.removeAll { $0 == operation.uuid }
+            order.insert(operation.uuid, at: try #require(operation.index))
+        }
+        #expect(order.filter { safariIDs.contains($0) } == permutation.map { safariIDs[$0] })
+        #expect(order.filter { independent.contains($0) } == independent)
+    }
+}
