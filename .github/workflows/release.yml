@@ -3,6 +3,8 @@ name: Release
 on:
   push:
     branches: [main]
+    # GitHub skips path filters on tag pushes, so a tag still releases.
+    paths-ignore: ['**.md']
     tags: ['[0-9]*']
 
 permissions:
