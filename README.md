@@ -6,7 +6,7 @@ Bookmarker is a macOS bookmark manager. Its first tool reads the personal Chrome
 
 ## Run
 
-Provision `Bookmarker Self-Signed` once in your login keychain. Restore the existing identity from your backup when setting up another Mac. For the first setup, run `make cert` in Terminal and approve the macOS trust prompt. Back up the identity with its private key in Keychain Access.
+Builds sign with the `Bookmarker Self-Signed` identity in your login keychain. On another Mac, import the `p12` file of the **Bookmarker code signing certificate** item in 1Password into the login keychain, with its `p12 password`. Do not make a new identity for this app: a new certificate changes the designated requirement, so installed copies need Full Disk Access again. Run `make cert` only for a fork that has no identity yet, and approve the macOS trust prompt.
 
 ```sh
 make test
@@ -57,6 +57,15 @@ All builds embed the same public Ed25519 key from `Packaging/Info.plist`. Sparkl
 | `SPARKLE_ED_PRIVATE_KEY` | The existing Bookmarker Sparkle private key, stored in the `private key` field in 1Password. |
 | `SIGNING_CERTIFICATE_P12` | Base64-encoded archive of the existing `Bookmarker Self-Signed` macOS code-signing identity. |
 | `SIGNING_CERTIFICATE_PASSWORD` | Password for that certificate archive. |
+
+To set or reset the two certificate secrets, set `OP_VAULT` (and `OP_ACCOUNT` if you have more than one account) in the environment or in `~/.config/app-signing.env`, then run:
+
+```sh
+bash scripts/set-signing-secrets.sh --check   # finds the identity, op and gh; exports and changes nothing
+bash scripts/set-signing-secrets.sh           # sets both secrets from the 1Password item
+```
+
+The script checks that the 1Password copy has certificate SHA-1 `8cfe48e85163990a94643e45e5a6f3bb817169a4`, the certificate of 0.1.0. If the item is missing, it exports that identity from the login keychain, saves it to 1Password, then sets the secrets.
 
 Tag a release `MAJOR.MINOR.PATCH` to publish the stable disk image and update feed. After a stable tag exists, pushes to `main` publish a rolling Beta feed. Each feed points to a versioned disk image. Sparkle checks the signed feed and verifies the disk image before extraction. The release workflow checks the download address, archive signature, byte length, and bundle versions before publication. Releases use a self-signed identity. macOS can require approval when opening the first download.
 
